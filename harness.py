@@ -1,0 +1,782 @@
+# Copyright 2026 Suraj / PLE-Verify contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""PLE-Verify agent harness: Planner -> Worker -> Preflight Audit -> Verifier.
+
+Key improvements over the baseline `plan-verify` sample:
+1. Read-only deterministic preflight audit (`domain_checks.py`) runs in the
+   task container before the LLM verifier (zero LLM cost), catching broken
+   zips, NaN/Inf, Excel formula errors/uncached values, IFC header/footer
+   errors, DOCX placeholders, PDF markers, and Python syntax errors.
+2. Fixes silent false-PASS: an empty verifier reply or a PASS issued while
+   critical preflight issues remain (or without reading any files) does NOT
+   pass silently.
+3. Native MCP tool discovery via `taskbridge.MCPClient` so tasks that expose
+   MCP servers work seamlessly (and `kit check` stays warning-free).
+4. Proactive context compaction before hitting HTTP 400 (preserving recent
+   tool outputs and Claude thinking blocks) plus reactive 400 fallback.
+5. Cross-model compatibility guards: optional streaming (`USE_STREAMING=1`),
+   safe fallback if an endpoint rejects `reasoning_effort` or
+   `max_completion_tokens`, and env-based ablation toggles (`ENABLE_PLANNER`,
+   `ENABLE_PREFLIGHT`, `ENABLE_VERIFIER`, `MAX_TURNS`) for clean experiments.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import json
+import os
+import re
+from typing import Any
+
+import domain_checks
+import taskbridge
+
+MAX_EFFORT_MODELS = ("claude", "glm", "gpt-6", "deepseek-v4")
+RETRY_WAITS = (5, 15, 30, 60, 120)
+CONTEXT_FULL = re.compile(
+    r"context.?(length|window)|prompt is too long|maximum prompt length"
+    r"|exceed[^.]{0,40}(token|context)",
+    re.I,
+)
+WRAP_UP = {
+    "role": "user",
+    "content": (
+        "Time or turn budget is up for this step. Stop calling tools and reply"
+        " with your answer."
+    ),
+}
+TOOL_NAME_SAFE_RE = re.compile(r"[^a-zA-Z0-9_-]")
+DEFAULT_WRAP_UP_SEC = 240
+RESULT_CHARS = 20_000
+CUT_KEEP = 1000
+KEEP_RECENT_TOOL_MSGS = 6
+MAX_NUDGES = 3
+PLAN_SHARE = 0.08
+CHECK_SHARE = 0.22
+MIN_STEP_SEC = 120
+
+PLANNER_PROMPT = """You plan a long-horizon engineering task that another engineer will execute in a Linux container with no internet access.
+Inspect the task files with your read-only tools (bash starts in {workdir}). Do NOT create or modify any file.
+Then write a crisp, structured plan covering:
+1. Every required deliverable with its EXACT path, filename, and format.
+2. Key source files, drawing sheets, specs, and code/standard clauses to read first.
+3. Calculation/modeling method, unit system, and EVERY hard constraint (safety, geometry, clash, spec limit).
+4. Exact verification commands to recompute numbers and validate each deliverable.
+
+Domain reminders:
+{checklist}"""
+
+WORKER_PROMPT = """You are an expert licensed-level engineer working in a Linux container with no internet access.
+Your tools act inside the container; bash starts in {workdir}.
+Rules:
+- Read all referenced source files, drawings, tables, and specs carefully before designing or calculating.
+- Compute with Python code, never mentally. Double-check units at every conversion boundary.
+- Treat every hard constraint as non-negotiable: one broken hard constraint caps the score.
+- For spreadsheets (.xlsx) with formulas, recalculate cached values (e.g. LibreOffice --headless --convert-to xlsx if installed) and confirm zero error cells.
+- Write every deliverable to its EXACT required path and format, then re-open and verify it.
+- Do not stop early; finish every item in the task prompt.
+- When complete, reply without calling a tool: list each deliverable path and its key verified numerical/engineering results.
+
+Domain reminders:
+{checklist}"""
+
+VERIFIER_PROMPT = """You are an independent engineering reviewer checking another engineer's deliverables in a Linux container.
+You have the task prompt, the plan, an automated preflight audit report, and the engineer's summary.
+Open and inspect the actual deliverables with your read-only tools (bash starts in {workdir}). Do NOT create or modify any file.
+Verify:
+1. Exact deliverable paths, filenames, formats, and archive members.
+2. Every task requirement and hard constraint against the raw source files.
+3. Key numerical values, unit conversions, formulas, and code clauses — recompute independently with Python!
+4. Any critical issues or warnings flagged in the preflight audit below.
+
+If every single requirement and hard constraint holds AND there are no unaddressed critical issues, reply with the single word PASS and nothing else.
+Otherwise reply with a numbered list of concrete, actionable gaps citing exact file paths and values.
+
+Domain reminders:
+{checklist}"""
+
+
+@dataclasses.dataclass
+class Config:
+  """Runtime settings loaded from environment variables."""
+
+  model: str
+  effort: str | None
+  max_output_tokens: int
+  compact_chars: int
+  enable_planner: bool
+  enable_preflight: bool
+  enable_verifier: bool
+  max_fix_rounds: int
+  max_turns: int
+  use_streaming: bool
+  wrap_up_sec: int
+  cache_mark: bool
+
+
+def _env_bool(name: str, default: bool) -> bool:
+  raw = os.environ.get(name)
+  if raw is None:
+    return default
+  return raw.strip().lower() not in ("0", "false", "no", "off", "")
+
+
+def _env_int(name: str, default: int, minimum: int = 0) -> int:
+  raw = os.environ.get(name)
+  if not raw:
+    return default
+  try:
+    return max(minimum, int(raw))
+  except ValueError:
+    return default
+
+
+def load_config() -> Config:
+  """Reads runtime configuration from environment variables."""
+  model = os.environ["MODEL_NAME"]
+  raw_effort = os.environ.get("REASONING_EFFORT", "").strip().lower()
+  if raw_effort in ("none", "off", "omit", "default"):
+    effort: str | None = None
+  elif raw_effort:
+    effort = raw_effort
+  else:
+    effort = (
+        "max" if any(m in model.lower() for m in MAX_EFFORT_MODELS) else "high"
+    )
+  return Config(
+      model=model,
+      effort=effort,
+      max_output_tokens=_env_int("MAX_OUTPUT_TOKENS", 32000, minimum=256),
+      compact_chars=_env_int("COMPACT_CHARS", 320_000, minimum=20_000),
+      enable_planner=_env_bool("ENABLE_PLANNER", True),
+      enable_preflight=_env_bool("ENABLE_PREFLIGHT", True),
+      enable_verifier=_env_bool("ENABLE_VERIFIER", True),
+      max_fix_rounds=_env_int("MAX_FIX_ROUNDS", 2, minimum=0),
+      max_turns=_env_int("MAX_TURNS", 120, minimum=4),
+      use_streaming=_env_bool("USE_STREAMING", False),
+      wrap_up_sec=_env_int("WRAP_UP_SEC", DEFAULT_WRAP_UP_SEC, minimum=30),
+      cache_mark="claude" in model.lower(),
+  )
+
+
+def _tool_def(name: str, description: str, **params: str) -> dict[str, Any]:
+  return {
+      "type": "function",
+      "function": {
+          "name": name,
+          "description": description,
+          "parameters": {
+              "type": "object",
+              "properties": {k: {"type": v} for k, v in params.items()},
+              "required": list(params),
+          },
+      },
+  }
+
+
+BASE_TOOLS = [
+    _tool_def(
+        "bash",
+        "Run a bash command (120 s limit) and return its exit code and output.",
+        command="string",
+    ),
+    _tool_def("read_file", "Read a text file from the task container.", path="string"),
+    _tool_def(
+        "write_file",
+        "Create or overwrite a file in the task container; parent folders are created.",
+        path="string",
+        content="string",
+    ),
+]
+BASE_READ_ONLY = BASE_TOOLS[:2]
+
+
+@dataclasses.dataclass
+class SessionState:
+  """Mutable per-task state shared across Planner/Worker/Verifier steps."""
+
+  config: Config
+  client: Any
+  turns_used: int = 0
+  drop_reasoning_effort: bool = False
+  use_max_tokens_key: bool = False
+  mcp_registry: dict[str, tuple[taskbridge.MCPClient, str]] = dataclasses.field(
+      default_factory=dict
+  )
+  mcp_tools: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+
+
+def clip(text: str, limit: int = RESULT_CHARS) -> str:
+  """Middle-truncates long strings so both headers and errors stay visible."""
+  if len(text) <= limit:
+    return text
+  half = limit // 2
+  return (
+      f"{text[:half]}\n[... {len(text) - limit} characters cut"
+      f" ...]\n{text[-half:]}"
+  )
+
+
+def marked(messages: list[dict[str, Any]], cache_mark: bool) -> list[dict[str, Any]]:
+  """Adds ephemeral cache breakpoints on Claude system and latest messages."""
+  if not cache_mark:
+    return messages
+  out = list(messages)
+  for i in {0, len(out) - 1}:
+    m, content = out[i], out[i].get("content")
+    if isinstance(content, str) and content:
+      out[i] = {
+          **m,
+          "content": [{
+              "type": "text",
+              "text": content,
+              "cache_control": {"type": "ephemeral"},
+          }],
+      }
+    else:
+      out[i] = {**m, "cache_control": {"type": "ephemeral"}}
+  return out
+
+
+def _estimate_chars(messages: list[dict[str, Any]]) -> int:
+  total = 0
+  for m in messages:
+    c = m.get("content")
+    if isinstance(c, str):
+      total += len(c)
+    elif c is not None:
+      total += len(json.dumps(c, ensure_ascii=False, default=str))
+    tc = m.get("tool_calls")
+    if tc:
+      total += len(json.dumps(tc, ensure_ascii=False, default=str))
+  return total
+
+
+def compact_messages(
+    messages: list[dict[str, Any]],
+    *,
+    force: bool = False,
+    keep_recent: int = KEEP_RECENT_TOOL_MSGS,
+    cut_keep: int = CUT_KEEP,
+) -> int:
+  """Truncates stale large tool outputs while preserving thinking blocks.
+
+  When `force=False`, keeps the newest `keep_recent` tool messages untouched so
+  active debugging context stays intact. When `force=True` (after a 400
+  context-overflow error), falls back to cutting the older half of any long
+  tool message.
+  """
+  long_idx = [
+      idx
+      for idx, msg in enumerate(messages)
+      if msg.get("role") == "tool"
+      and isinstance(msg.get("content"), str)
+      and len(msg["content"]) > 2 * cut_keep
+  ]
+  if not long_idx:
+    return 0
+  candidates = long_idx if force else long_idx[:-keep_recent] if len(long_idx) > keep_recent else []
+  if not candidates:
+    return 0
+  cut = candidates[: max(1, len(candidates) // 2)]
+  for idx in cut:
+    messages[idx]["content"] = (
+        messages[idx]["content"][:cut_keep]
+        + "\n[... compacted to save context; re-run tool if needed]"
+    )
+  return len(cut)
+
+
+async def discover_mcp_tools(session: Any, state: SessionState) -> None:
+  """Initializes task MCP servers and registers their tools safely."""
+  if not session.mcp_servers:
+    return
+  for idx, srv in enumerate(session.mcp_servers):
+    url = srv.get("url")
+    if not isinstance(url, str) or not url:
+      continue
+    raw_name = str(srv.get("name") or f"srv{idx}")
+    safe_srv = TOOL_NAME_SAFE_RE.sub("_", raw_name)[:20]
+    mcp = taskbridge.MCPClient(session, url, client="ple-verify")
+    try:
+      await mcp.initialize()
+      tools = await mcp.list_tools()
+    except Exception as exc:
+      await session.log(f"MCP server {raw_name!r} unavailable: {exc}")
+      continue
+    for t in tools:
+      tname = t["name"]
+      alias = TOOL_NAME_SAFE_RE.sub("_", f"mcp__{safe_srv}__{tname}")[:64]
+      while alias in state.mcp_registry:
+        alias = f"{alias[:60]}_{len(state.mcp_registry)}"
+      state.mcp_registry[alias] = (mcp, tname)
+      schema = t.get("inputSchema") or {"type": "object", "properties": {}}
+      if "type" not in schema:
+        schema = {"type": "object", "properties": {}}
+      state.mcp_tools.append({
+          "type": "function",
+          "function": {
+              "name": alias,
+              "description": (t.get("description") or f"MCP tool {tname}")[:1024],
+              "parameters": schema,
+          },
+      })
+    await session.log(f"MCP server {raw_name!r}: registered {len(tools)} tool(s)")
+
+
+async def run_tool(session: Any, state: SessionState, fn: dict[str, Any]) -> str:
+  """Executes one local or MCP tool call and returns a clipped string."""
+  name = fn.get("name", "")
+  try:
+    args = json.loads(fn.get("arguments") or "{}")
+    if not isinstance(args, dict):
+      raise TypeError("arguments must be a JSON object")
+    fn["arguments"] = json.dumps(args, allow_nan=False)
+  except (TypeError, ValueError) as exc:
+    fn["arguments"] = "{}"
+    return f"error: invalid JSON arguments ({exc}); send the call again"
+  try:
+    if name == "bash":
+      result = await session.exec(args["command"])
+      return clip(f"exit code {result['exit_code']}\n{result['output']}")
+    if name == "read_file":
+      data = await session.read_file(args["path"])
+      return clip(data.decode("utf-8", "replace"))
+    if name == "write_file":
+      written = await session.write_file(args["path"], args["content"])
+      return f"wrote {written} bytes to {args['path']}"
+    if name in state.mcp_registry:
+      mcp, remote_name = state.mcp_registry[name]
+      out = await mcp.call_tool(remote_name, args)
+      return clip(json.dumps(out, ensure_ascii=False, default=str))
+    return f"error: unknown tool {name!r}"
+  except (taskbridge.TaskError, taskbridge.MCPError, KeyError, ValueError) as exc:
+    return f"error: {type(exc).__name__}: {exc}"
+
+
+async def _call_model(
+    state: SessionState,
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]],
+    wrap_up: bool,
+) -> tuple[dict[str, Any], str, str, dict[str, int] | None]:
+  """Calls the chat-completions endpoint (buffered or streaming).
+
+  Returns `(turn_dict, text_content, finish_reason, usage_dict_or_None)`.
+  """
+  cfg = state.config
+  kwargs: dict[str, Any] = {
+      "model": cfg.model,
+      "messages": marked(messages, cfg.cache_mark),
+      "tools": tools,
+      "tool_choice": "none" if wrap_up else "auto",
+  }
+  if state.use_max_tokens_key:
+    kwargs["max_tokens"] = cfg.max_output_tokens
+  else:
+    kwargs["max_completion_tokens"] = cfg.max_output_tokens
+  if cfg.effort and not state.drop_reasoning_effort:
+    kwargs["reasoning_effort"] = cfg.effort
+
+  if not cfg.use_streaming:
+    reply = await state.client.chat.completions.create(**kwargs)
+    msg = reply.choices[0].message
+    finish = reply.choices[0].finish_reason or "stop"
+    turn = msg.model_dump(exclude_none=True)
+    usage = None
+    if reply.usage:
+      details = getattr(reply.usage, "prompt_tokens_details", None)
+      usage = {
+          "input": reply.usage.prompt_tokens or 0,
+          "output": reply.usage.completion_tokens or 0,
+          "cached": getattr(details, "cached_tokens", 0) or 0,
+      }
+    return turn, (msg.content or ""), finish, usage
+
+  # Streaming mode keeps idle proxies alive during long reasoning responses.
+  kwargs["stream"] = True
+  kwargs["stream_options"] = {"include_usage": True}
+  stream = await state.client.chat.completions.create(**kwargs)
+  text_parts: list[str] = []
+  tc_map: dict[int, dict[str, Any]] = {}
+  finish = ""
+  usage = None
+  async for chunk in stream:
+    if getattr(chunk, "usage", None):
+      details = getattr(chunk.usage, "prompt_tokens_details", None)
+      usage = {
+          "input": chunk.usage.prompt_tokens or 0,
+          "output": chunk.usage.completion_tokens or 0,
+          "cached": getattr(details, "cached_tokens", 0) or 0,
+      }
+    if not getattr(chunk, "choices", None):
+      continue
+    choice = chunk.choices[0]
+    if getattr(choice, "finish_reason", None):
+      finish = choice.finish_reason
+    delta = getattr(choice, "delta", None)
+    if not delta:
+      continue
+    if getattr(delta, "content", None):
+      text_parts.append(delta.content)
+    for tc in getattr(delta, "tool_calls", None) or []:
+      idx = tc.index if tc.index is not None else 0
+      slot = tc_map.setdefault(
+          idx,
+          {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+      )
+      if tc.id:
+        slot["id"] = tc.id
+      if getattr(tc, "function", None):
+        if tc.function.name:
+          slot["function"]["name"] += tc.function.name
+        if tc.function.arguments:
+          slot["function"]["arguments"] += tc.function.arguments
+  if not finish:
+    raise RuntimeError("stream ended without finish_reason")
+  text = "".join(text_parts)
+  turn = {"role": "assistant", "content": text}
+  if tc_map:
+    turn["tool_calls"] = [tc_map[k] for k in sorted(tc_map)]
+  return turn, text, finish, usage
+
+
+async def _recover(
+    session: Any,
+    state: SessionState,
+    messages: list[dict[str, Any]],
+    exc: Exception,
+    waits: Any,
+    until: float,
+) -> bool:
+  """Recovers from context overflow, unsupported optional params, or 429/5xx."""
+  status = getattr(exc, "status_code", None)
+  err_text = str(exc)
+  low = err_text.lower()
+  if status == 400:
+    if CONTEXT_FULL.search(err_text):
+      n = compact_messages(messages, force=True)
+      if n:
+        await session.log(f"context full (400): compacted {n} tool result(s)")
+        return True
+      return False
+    if (
+        not state.drop_reasoning_effort
+        and state.config.effort
+        and "reasoning_effort" in low
+    ):
+      state.drop_reasoning_effort = True
+      await session.log("endpoint rejected reasoning_effort; retrying without it")
+      return True
+    if not state.use_max_tokens_key and "max_completion_tokens" in low:
+      state.use_max_tokens_key = True
+      await session.log(
+          "endpoint rejected max_completion_tokens; retrying with max_tokens"
+      )
+      return True
+    return False
+
+  wait = next(waits, None)
+  is_network_err = isinstance(exc, (ConnectionError, TimeoutError, OSError)) or (
+      type(exc).__name__ in ("APIConnectionError", "APITimeoutError", "APIError")
+  )
+  is_stream_drop = isinstance(exc, RuntimeError) and "finish_reason" in low
+  retryable_status = status in (408, 409, 429) or (
+      isinstance(status, int) and status >= 500
+  )
+  if wait is None or not (
+      retryable_status or (status is None and (is_network_err or is_stream_drop))
+  ):
+    return False
+  left = session.time_left()
+  if left is not None and left > until:
+    wait = min(wait, max(1.0, left - until))
+  await session.log(
+      f"model call failed ({err_text[:200]}); retrying in {wait:.0f} s"
+  )
+  await asyncio.sleep(wait)
+  return True
+
+
+async def run_agent(
+    session: Any,
+    state: SessionState,
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]],
+    until: float,
+    *,
+    final: bool = False,
+) -> tuple[str, int]:
+  """Runs one role's tool-calling loop until completion or deadline.
+
+  Returns `(final_text, tool_calls_executed)`.
+  """
+  nudges, head, waits = 0, "", iter(RETRY_WAITS)
+  tool_calls_made = 0
+  cfg = state.config
+  while True:
+    if _estimate_chars(messages) > cfg.compact_chars:
+      cut = compact_messages(messages, force=False)
+      if cut:
+        await session.log(f"proactive compaction: trimmed {cut} old tool result(s)")
+
+    left = session.time_left()
+    turns_left = cfg.max_turns - state.turns_used
+    wrap_up = (left is not None and left < until) or turns_left <= 1
+    if wrap_up and messages[-1:] != [WRAP_UP]:
+      messages.append(dict(WRAP_UP))
+
+    if left is None:
+      timeout = None
+    elif wrap_up:
+      timeout = max(5.0, min(cfg.wrap_up_sec, left))
+    else:
+      timeout = max(5.0, left - until)
+
+    try:
+      turn, content, finish, usage = await asyncio.wait_for(
+          _call_model(state, messages, tools, wrap_up),
+          timeout,
+      )
+    except asyncio.TimeoutError:
+      if wrap_up:
+        return head, tool_calls_made
+      continue
+    except Exception as exc:
+      if await _recover(session, state, messages, exc, waits, until):
+        continue
+      raise
+
+    state.turns_used += 1
+    waits = iter(RETRY_WAITS)
+    if usage:
+      await session.usage(cfg.model, usage["input"], usage["output"], usage["cached"])
+
+    cut = finish == "length"
+    text = head + content
+    if final and text:
+      session.final_message = text
+
+    tcalls = turn.get("tool_calls") or []
+    if wrap_up or not tcalls:
+      turn.pop("tool_calls", None)
+      if content:
+        messages.append(turn)
+      if wrap_up or (content and not cut) or nudges == MAX_NUDGES:
+        return text, tool_calls_made
+      nudges, head = nudges + 1, text
+      messages.append({
+          "role": "user",
+          "content": (
+              "Your reply was cut off; continue exactly where it stopped."
+              if cut
+              else "Continue, and finish with your answer."
+          ),
+      })
+      continue
+
+    nudges, head = 0, ""
+    messages.append(turn)
+    for call in tcalls:
+      fn = call["function"]
+      await session.log(f"{fn.get('name')} {str(fn.get('arguments', ''))[:200]}")
+      result = await run_tool(session, state, fn)
+      tool_calls_made += 1
+      messages.append(
+          {"role": "tool", "tool_call_id": call["id"], "content": result}
+      )
+
+    if left is not None:
+      mins = max(0, int(((session.time_left() or 0) - until) // 60))
+      turns_rem = max(0, cfg.max_turns - state.turns_used)
+      messages[-1]["content"] += f"\n[{mins} min | {turns_rem} turns left]"
+
+
+def _conversation(system: str, session: Any, prompt: str, checklist: str) -> list[dict[str, Any]]:
+  return [
+      {
+          "role": "system",
+          "content": system.format(workdir=session.workdir, checklist=checklist),
+      },
+      {"role": "user", "content": prompt},
+  ]
+
+
+async def run_preflight(session: Any, instruction: str) -> dict[str, Any]:
+  """Runs the zero-token read-only deliverable audit inside the container."""
+  hints = domain_checks.extract_path_hints(instruction, session.workdir)
+  cmd = domain_checks.build_preflight_command(hints)
+  try:
+    result = await session.exec(cmd, timeout_sec=60)
+  except Exception as exc:
+    return {
+        "files_checked": 0,
+        "critical": [],
+        "warnings": [f"preflight exec error: {exc}"],
+        "summary": [],
+    }
+  report = domain_checks.parse_preflight_output(result.get("output", ""))
+  await session.log(
+      f"preflight: files={report['files_checked']}"
+      f" critical={len(report['critical'])}"
+      f" warnings={len(report['warnings'])}"
+  )
+  return report
+
+
+def _format_preflight(report: dict[str, Any] | None) -> str:
+  if not report:
+    return "(preflight audit disabled)"
+  return clip(json.dumps(report, indent=2), limit=8_000)
+
+
+def _is_explicit_pass(verdict: str) -> bool:
+  """Only an explicit PASS passes; empty/truncated replies do NOT pass."""
+  cleaned = verdict.strip("*_. \r\n\t").upper()
+  return cleaned == "PASS"
+
+
+def _make_client() -> Any:
+  import openai
+
+  return openai.AsyncOpenAI(max_retries=5, timeout=1800)
+
+
+async def solve(
+    session: Any,
+    *,
+    client: Any | None = None,
+    config: Config | None = None,
+) -> str:
+  """Runs the full PLE-Verify pipeline for a single task session."""
+  cfg = config or load_config()
+  state = SessionState(config=cfg, client=client or _make_client())
+  await discover_mcp_tools(session, state)
+
+  total = session.time_left()
+  effective_wrap_up = (
+      cfg.wrap_up_sec if total is None else min(cfg.wrap_up_sec, max(15.0, total * 0.15))
+  )
+  task = session.instruction
+  checklist = domain_checks.build_checklist(task)
+  worker_tools = BASE_TOOLS + state.mcp_tools
+  read_only_tools = BASE_READ_ONLY + state.mcp_tools
+
+  def until(share: float) -> float:
+    return 0.0 if total is None else total * share
+
+  def has_time(wrap_up: float) -> bool:
+    left = session.time_left()
+    turns_ok = (cfg.max_turns - state.turns_used) >= 3
+    min_sec = MIN_STEP_SEC if total is None or total >= 1200 else max(10.0, total * 0.05)
+    time_ok = left is None or (left - wrap_up) >= min_sec
+    return turns_ok and time_ok
+
+  # 1. Optional Planner (read-only exploration + hard-constraint mapping)
+  plan = ""
+  if cfg.enable_planner and has_time(until(1.0 - PLAN_SHARE)):
+    plan, _ = await run_agent(
+        session,
+        state,
+        _conversation(PLANNER_PROMPT, session, task, checklist),
+        read_only_tools,
+        until(1.0 - PLAN_SHARE),
+    )
+    await session.log(f"plan: {plan[:1000]}")
+
+  # 2. Worker (executes the task and creates deliverables)
+  worker_prompt = f"{task}\n\n## Plan\n{plan}" if plan else task
+  work = _conversation(WORKER_PROMPT, session, worker_prompt, checklist)
+  worker_until = until(CHECK_SHARE) if cfg.enable_verifier else effective_wrap_up
+  summary, _ = await run_agent(
+      session, state, work, worker_tools, worker_until, final=True
+  )
+
+  # 3. Preflight Audit -> Independent Verifier -> Targeted Fix Loop
+  if not cfg.enable_verifier:
+    return summary or session.final_message
+
+  for round_idx in range(cfg.max_fix_rounds):
+    verifier_until = until(CHECK_SHARE / (2 ** (round_idx + 1)))
+    if not has_time(verifier_until):
+      break
+
+    preflight = await run_preflight(session, task) if cfg.enable_preflight else None
+    critical = (preflight or {}).get("critical", [])
+
+    review_prompt = (
+        f"## Task\n{task}\n\n"
+        + (f"## Plan\n{plan}\n\n" if plan else "")
+        + f"## Automated Preflight Audit\n{_format_preflight(preflight)}\n\n"
+        + f"## Engineer's Summary\n{summary}"
+    )
+    verdict, v_tools = await run_agent(
+        session,
+        state,
+        _conversation(VERIFIER_PROMPT, session, review_prompt, checklist),
+        read_only_tools,
+        verifier_until,
+    )
+    await session.log(f"verifier r{round_idx + 1} (tools={v_tools}): {verdict[:1000]}")
+
+    explicit_pass = _is_explicit_pass(verdict)
+    # Never silently pass on empty output or when critical preflight bugs remain.
+    if explicit_pass and not critical and v_tools > 0:
+      break
+
+    if not has_time(effective_wrap_up):
+      break
+
+    gap_parts: list[str] = []
+    if critical:
+      gap_parts.append(
+          "Automated preflight audit found CRITICAL issues:\n"
+          + "\n".join(f"- {c}" for c in critical)
+      )
+    if verdict.strip() and not explicit_pass:
+      gap_parts.append(f"Reviewer gaps:\n{verdict}")
+    elif not verdict.strip():
+      gap_parts.append(
+          "Reviewer returned an empty reply; re-check every deliverable path,"
+          " format, calculation, and hard constraint directly before replying."
+      )
+    elif explicit_pass and v_tools == 0:
+      gap_parts.append(
+          "Reviewer did not open any deliverable files; verify every required"
+          " output file exists, is valid, and matches recomputed numbers."
+      )
+
+    if not gap_parts:
+      break
+
+    work.append({
+        "role": "user",
+        "content": (
+            "Checks found the following issues before submission:\n\n"
+            + "\n\n".join(gap_parts)
+            + "\n\nFix every real issue, re-run verification checks, and reply"
+            " with your updated summary."
+        ),
+    })
+    fix_until = (
+        effective_wrap_up if round_idx == cfg.max_fix_rounds - 1 else verifier_until
+    )
+    new_summary, _ = await run_agent(
+        session, state, work, worker_tools, fix_until, final=True
+    )
+    summary = new_summary or summary
+
+  return summary or session.final_message

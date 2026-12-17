@@ -1,0 +1,451 @@
+# Copyright 2026 Suraj / PLE-Verify contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Task-agnostic engineering preflight audits and domain checklists.
+
+This module contains zero task-specific logic or hard-coded answers. It
+generates a read-only Python audit script that runs inside the task container
+to catch mechanical deliverable bugs (missing/empty files, corrupt zips, NaN/Inf
+values, un-evaluated Excel formulas, broken IFC headers, placeholder text)
+before spending LLM verifier tokens, and provides general discipline checklists
+for structural, civil, electrical, and mechanical engineering tasks.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+
+PATH_HINT_RE = re.compile(r"/(?:app|filesystem)/[A-Za-z0-9._/\-]+")
+
+DISCIPLINE_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "mechanical": (
+        "hvac",
+        "chilled water",
+        "chilled-water",
+        "piping",
+        "pipe",
+        "duct",
+        "cooling",
+        "condenser",
+        "pump",
+        "sprinkler",
+        "ashrae",
+        "fire",
+        "cfd",
+        "les ",
+        "mesh",
+        "flush",
+        "passivation",
+        "life-cycle cost",
+        "lcc",
+        "mep",
+    ),
+    "electrical": (
+        "electrical",
+        "voltage drop",
+        "ampacity",
+        "feeder",
+        "cable",
+        "wire schedule",
+        "13.8 kv",
+        "medium-voltage",
+        "low-voltage",
+        "duct-bank",
+        "duct bank",
+        "solar",
+        "pv ",
+        "interconnection",
+        "backfeed",
+        "division 26",
+        "nec",
+        "ieee",
+        "device takeoff",
+        "switchgear",
+    ),
+    "structural": (
+        "structural",
+        "seismic",
+        "wind",
+        "diaphragm",
+        "shear wall",
+        "shear-wall",
+        "roof deck",
+        "steel",
+        "beam",
+        "column",
+        "lateral load",
+        "asce 7",
+        "aisc",
+        "aci 318",
+        "lrfd",
+        "asd",
+        "eor ",
+    ),
+    "civil": (
+        "civil",
+        "geotechnical",
+        "footing",
+        "settlement",
+        "clay",
+        "soil",
+        "boring",
+        "compaction",
+        "earthwork",
+        "shoring",
+        "excavation",
+        "groundwater",
+        "spillway",
+        "stormwater",
+        "aggregate pier",
+        "landscape",
+        "estimate",
+        "site model",
+        "campus",
+    ),
+}
+
+DISCIPLINE_CHECKLISTS: dict[str, str] = {
+    "mechanical": (
+        "- Mechanical checks: verify flow/energy/mass balance, pressure drop and"
+        " velocity limits, equipment capacities, piping/duct clash clearances"
+        " (3D coordinates and elevations), and strict SI vs IP unit consistency"
+        " (GPM vs L/s, BTU/h vs kW, psi vs kPa, in vs mm)."
+    ),
+    "electrical": (
+        "- Electrical checks: verify ampacity and derating (ambient temp,"
+        " conduit fill, duct-bank heating), voltage drop %, short-circuit /"
+        " interrupting ratings, phase/load totals, feeder/device counts against"
+        " drawings, and exact code/spec clause citations (NEC/IEEE/utility)."
+    ),
+    "structural": (
+        "- Structural checks: verify load combinations (LRFD vs ASD consistency,"
+        " never mix factored and service loads), governing load path and"
+        " equilibrium (sum of reactions = applied load), diaphragm unit shear"
+        " and chord/collector forces, and deflection/drift/capacity ratios <= 1.0."
+    ),
+    "civil": (
+        "- Civil/geotech checks: verify groundwater depth, soil unit weights,"
+        " effective vs total stress, factor of safety / allowable bearing and"
+        " settlement limits, datum/elevation consistency, spec acceptance"
+        " criteria, and stormwater/grading continuity."
+    ),
+}
+
+UNIVERSAL_CHECKLIST = (
+    "- Hard-constraint rule: a single broken hard constraint (missing file,"
+    " wrong path, safety/code violation, infeasible geometry, formula error)"
+    " severely caps the score. Check EVERY hard constraint explicitly.\n"
+    "- Units & rounding: recompute key numbers from raw inputs using Python;"
+    " confirm units match headers and prompt requirements.\n"
+    "- Completeness: confirm every requested deliverable exists at the exact"
+    " required path/format with zero placeholder text (TODO/TBD/XX/INSERT)."
+)
+
+
+def extract_path_hints(instruction: str, workdir: str) -> list[str]:
+  """Extracts plausible output/work directory paths from the task prompt."""
+  found: list[str] = []
+  for raw in PATH_HINT_RE.findall(instruction or ""):
+    cleaned = raw.rstrip(".,;:)]}'\"")
+    if cleaned and cleaned not in found:
+      found.append(cleaned)
+  for default in (workdir, "/app/output", "/filesystem"):
+    if default and default not in found:
+      found.append(default)
+  return found[:25]
+
+
+def detect_disciplines(instruction: str) -> list[str]:
+  """Detects matching engineering disciplines using general keyword counts."""
+  text = (instruction or "").lower()
+  scored: list[tuple[int, str]] = []
+  for discipline, words in DISCIPLINE_KEYWORDS.items():
+    hits = sum(1 for word in words if word in text)
+    if hits > 0:
+      scored.append((hits, discipline))
+  scored.sort(reverse=True)
+  return [d for _, d in scored[:2]]
+
+
+def build_checklist(instruction: str) -> str:
+  """Builds a concise, task-agnostic verification checklist."""
+  lines = [UNIVERSAL_CHECKLIST]
+  for discipline in detect_disciplines(instruction):
+    lines.append(DISCIPLINE_CHECKLISTS[discipline])
+  return "\n".join(lines)
+
+
+def build_preflight_command(path_hints: list[str]) -> str:
+  """Returns a read-only bash command running a pure-stdlib deliverable audit.
+
+  The embedded Python script checks deliverable existence, sizes, zip integrity,
+  JSON/CSV parseability, NaN/Inf values, Excel formula errors and missing cached
+  values (when openpyxl is installed), IFC header/footer/entity sanity, DOCX zip
+  structure and placeholder text, and PDF header/trailer markers.
+  """
+  hints_literal = json.dumps(path_hints)
+  script = f"""import io, json, math, os, re, zipfile
+
+HINTS = {hints_literal}
+ERR_TOKENS = ("#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!")
+PLACEHOLDER_RE = re.compile(r"\\b(?:TODO|TBD|FIXME|LOREM IPSUM)\\b|\\[INSERT[^\\]]*\\]", re.I)
+MAX_FILES = 150
+MAX_TEXT_BYTES = 2_000_000
+
+critical = []
+warnings = []
+summary = []
+seen = set()
+checked = 0
+
+def add_file(p):
+  global checked
+  rp = os.path.realpath(p)
+  if rp in seen or checked >= MAX_FILES or not os.path.isfile(rp):
+    return
+  # Skip hidden cache dirs and huge dependency folders
+  parts = set(rp.split(os.sep))
+  if parts & {{".git", "__pycache__", "node_modules", ".venv", ".helpers_cache"}}:
+    return
+  seen.add(rp)
+  checked += 1
+  inspect_file(rp, None)
+
+def check_json_obj(label, obj):
+  if isinstance(obj, float) and (math.isnan(obj) or math.isinf(obj)):
+    critical.append(f"{{label}}: contains NaN/Inf value")
+  elif isinstance(obj, dict):
+    for v in list(obj.values())[:2000]:
+      check_json_obj(label, v)
+  elif isinstance(obj, list):
+    for v in obj[:2000]:
+      check_json_obj(label, v)
+
+def inspect_bytes(label, ext, data):
+  if len(data) == 0:
+    critical.append(f"{{label}}: file is empty (0 bytes)")
+    return
+  if ext == ".json":
+    try:
+      obj = json.loads(data.decode("utf-8"))
+      check_json_obj(label, obj)
+    except Exception as exc:
+      critical.append(f"{{label}}: invalid JSON ({{exc}})")
+  elif ext in (".csv", ".tsv"):
+    txt = data[:MAX_TEXT_BYTES].decode("utf-8", "replace")
+    rows = [r for r in txt.splitlines() if r.strip()]
+    if len(rows) <= 1:
+      warnings.append(f"{{label}}: CSV/TSV has {{len(rows)}} non-empty line(s)")
+    hits = [t for t in ERR_TOKENS if t in txt]
+    if hits:
+      critical.append(f"{{label}}: spreadsheet error tokens found: {{hits}}")
+    if re.search(r"(?:^|[,\\t ])(?:nan|inf|-inf)(?:$|[,\\t ])", txt, re.I):
+      warnings.append(f"{{label}}: possible NaN/Inf literal in tabular data")
+  elif ext == ".ifc":
+    txt = data[:MAX_TEXT_BYTES].decode("utf-8", "replace")
+    if "ISO-10303-21;" not in txt[:512]:
+      critical.append(f"{{label}}: missing ISO-10303-21; IFC header")
+    tail = data[-512:].decode("utf-8", "replace")
+    if "END-ISO-10303-21;" not in tail:
+      critical.append(f"{{label}}: missing END-ISO-10303-21; IFC footer (possibly truncated)")
+    if "IFCPROJECT" not in txt.upper():
+      critical.append(f"{{label}}: missing IFCPROJECT entity")
+    entities = len(re.findall(r"^#\\d+\\s*=", txt, re.M))
+    geom_hits = len(re.findall(r"IFC(?:WALL|SLAB|BEAM|COLUMN|PIPE|CABLE|DUCT|FLOW|SITE|BUILDING|SPACE|FIXTURE)", txt, re.I))
+    summary.append(f"{{label}}: IFC ok-syntax ({{len(data)}} B, ~{{entities}} entities, ~{{geom_hits}} building/MEP refs)")
+    if geom_hits == 0:
+      warnings.append(f"{{label}}: no common building/MEP entities detected in IFC preview")
+  elif ext == ".xlsx":
+    try:
+      with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        bad = zf.testzip()
+        if bad:
+          critical.append(f"{{label}}: corrupt xlsx zip entry {{bad}}")
+          return
+        names = zf.namelist()
+        if "xl/workbook.xml" not in names:
+          critical.append(f"{{label}}: missing xl/workbook.xml")
+          return
+    except Exception as exc:
+      critical.append(f"{{label}}: invalid xlsx container ({{exc}})")
+      return
+    try:
+      import openpyxl
+      wb_f = openpyxl.load_workbook(io.BytesIO(data), data_only=False, read_only=True)
+      wb_v = openpyxl.load_workbook(io.BytesIO(data), data_only=True, read_only=True)
+      err_cells = 0
+      blank_formula_cells = 0
+      for sname in wb_f.sheetnames:
+        ws_f, ws_v = wb_f[sname], wb_v[sname]
+        for rf, rv in zip(ws_f.iter_rows(values_only=True), ws_v.iter_rows(values_only=True)):
+          for cf, cv in zip(rf, rv):
+            if isinstance(cv, str) and any(t in cv for t in ERR_TOKENS):
+              err_cells += 1
+            elif isinstance(cf, str) and cf.startswith("=") and cv is None:
+              blank_formula_cells += 1
+      wb_f.close(); wb_v.close()
+      if err_cells:
+        critical.append(f"{{label}}: {{err_cells}} Excel formula error cell(s)")
+      if blank_formula_cells:
+        warnings.append(f"{{label}}: {{blank_formula_cells}} formula cell(s) have no cached value (recalculate via LibreOffice if needed)")
+      summary.append(f"{{label}}: XLSX checked ({{len(data)}} B, errs={{err_cells}}, uncached_formulas={{blank_formula_cells}})")
+    except ImportError:
+      # Fallback XML scan for error tokens inside sheet xml
+      with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        for nm in zf.namelist():
+          if nm.startswith("xl/worksheets/") and nm.endswith(".xml"):
+            xml_txt = zf.read(nm)[:MAX_TEXT_BYTES].decode("utf-8", "replace")
+            if any(t in xml_txt for t in ERR_TOKENS):
+              critical.append(f"{{label}}!{{nm}}: Excel error token in XML")
+      summary.append(f"{{label}}: XLSX container ok ({{len(data)}} B; openpyxl unavailable)")
+    except Exception as exc:
+      warnings.append(f"{{label}}: openpyxl inspection skipped ({{exc}})")
+  elif ext == ".docx":
+    try:
+      with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        bad = zf.testzip()
+        if bad:
+          critical.append(f"{{label}}: corrupt docx zip entry {{bad}}")
+          return
+        if "word/document.xml" not in zf.namelist():
+          critical.append(f"{{label}}: missing word/document.xml")
+          return
+        xml_txt = zf.read("word/document.xml")[:MAX_TEXT_BYTES].decode("utf-8", "replace")
+        plain = re.sub(r"<[^>]+>", " ", xml_txt)
+        plain = re.sub(r"\\s+", " ", plain).strip()
+        if len(plain) < 20:
+          warnings.append(f"{{label}}: DOCX body text looks very short ({{len(plain)}} chars)")
+        ph = PLACEHOLDER_RE.findall(plain)
+        if ph:
+          warnings.append(f"{{label}}: possible placeholder text: {{sorted(set(ph))[:5]}}")
+        summary.append(f"{{label}}: DOCX ok ({{len(data)}} B, ~{{len(plain)}} text chars)")
+    except Exception as exc:
+      critical.append(f"{{label}}: invalid docx ({{exc}})")
+  elif ext == ".pdf":
+    if not data[:16].lstrip().startswith(b"%PDF-"):
+      critical.append(f"{{label}}: missing %PDF- header")
+    if b"%%EOF" not in data[-1024:]:
+      warnings.append(f"{{label}}: missing %%EOF trailer in last 1024 bytes")
+    summary.append(f"{{label}}: PDF checked ({{len(data)}} B)")
+  elif ext in (".md", ".txt", ".py"):
+    txt = data[:MAX_TEXT_BYTES].decode("utf-8", "replace")
+    ph = PLACEHOLDER_RE.findall(txt)
+    if ph and ext in (".md", ".txt"):
+      warnings.append(f"{{label}}: possible placeholder text: {{sorted(set(ph))[:5]}}")
+    if ext == ".py":
+      try:
+        compile(txt, label, "exec")
+      except SyntaxError as exc:
+        critical.append(f"{{label}}: Python SyntaxError line {{exc.lineno}}: {{exc.msg}}")
+
+def inspect_file(path, label=None):
+  label = label or path
+  ext = os.path.splitext(path)[1].lower()
+  try:
+    size = os.path.getsize(path)
+  except OSError as exc:
+    critical.append(f"{{label}}: cannot stat ({{exc}})")
+    return
+  if size == 0:
+    critical.append(f"{{label}}: file is empty (0 bytes)")
+    return
+  if ext == ".zip":
+    try:
+      with zipfile.ZipFile(path) as zf:
+        bad = zf.testzip()
+        if bad:
+          critical.append(f"{{label}}: corrupt zip member {{bad}}")
+          return
+        members = [i for i in zf.infolist() if not i.is_dir()]
+        if not members:
+          critical.append(f"{{label}}: zip archive has 0 files")
+          return
+        summary.append(f"{{label}}: ZIP ok ({{size}} B, {{len(members)}} files)")
+        for info in members[:40]:
+          m_ext = os.path.splitext(info.filename)[1].lower()
+          if info.file_size == 0:
+            critical.append(f"{{label}}::{{info.filename}}: empty file inside zip")
+          elif m_ext in (".json", ".csv", ".tsv", ".ifc", ".xlsx", ".docx", ".pdf", ".md", ".txt", ".py") and info.file_size <= 25_000_000:
+            inspect_bytes(f"{{label}}::{{info.filename}}", m_ext, zf.read(info.filename))
+    except Exception as exc:
+      critical.append(f"{{label}}: invalid zip ({{exc}})")
+    return
+  if ext in (".json", ".csv", ".tsv", ".ifc", ".xlsx", ".docx", ".pdf", ".md", ".txt", ".py") and size <= 25_000_000:
+    try:
+      with open(path, "rb") as fh:
+        inspect_bytes(label, ext, fh.read())
+    except Exception as exc:
+      warnings.append(f"{{label}}: read skipped ({{exc}})")
+  else:
+    summary.append(f"{{label}}: exists ({{size}} B)")
+
+deliverable_exts = {{".zip", ".ifc", ".xlsx", ".docx", ".pdf", ".json", ".csv", ".tsv", ".py", ".md"}}
+for hint in HINTS:
+  if os.path.isfile(hint):
+    add_file(hint)
+  elif os.path.isdir(hint):
+    for root, dirs, files in os.walk(hint):
+      dirs[:] = [d for d in sorted(dirs) if d not in {{".git", "__pycache__", "node_modules", ".venv", ".helpers_cache"}}]
+      depth = root[len(hint):].count(os.sep)
+      if depth > 4:
+        dirs[:] = []
+        continue
+      for fn in sorted(files):
+        fp = os.path.join(root, fn)
+        ext = os.path.splitext(fn)[1].lower()
+        low = fp.lower()
+        # Focus on likely deliverables (paths mentioning output/submission, or exact hint dirs)
+        if ext in deliverable_exts and ("output" in low or "submission" in low or hint in ("/app/output",)):
+          add_file(fp)
+
+print(json.dumps({{
+  "files_checked": checked,
+  "critical": critical[:30],
+  "warnings": warnings[:30],
+  "summary": summary[:40],
+}}, indent=2))
+"""
+  return f"python3 - <<'__PLE_AUDIT__'\n{script}__PLE_AUDIT__"
+
+
+def parse_preflight_output(output: str) -> dict:
+  """Parses the JSON payload emitted by `build_preflight_command`."""
+  text = (output or "").strip()
+  start = text.find("{")
+  end = text.rfind("}")
+  if start == -1 or end <= start:
+    return {
+        "files_checked": 0,
+        "critical": [],
+        "warnings": [f"preflight audit did not return JSON: {text[:200]}"],
+        "summary": [],
+    }
+  try:
+    data = json.loads(text[start : end + 1])
+    if not isinstance(data, dict):
+      raise ValueError("not an object")
+    return {
+        "files_checked": int(data.get("files_checked", 0) or 0),
+        "critical": [str(x) for x in data.get("critical", [])],
+        "warnings": [str(x) for x in data.get("warnings", [])],
+        "summary": [str(x) for x in data.get("summary", [])],
+    }
+  except (TypeError, ValueError) as exc:
+    return {
+        "files_checked": 0,
+        "critical": [],
+        "warnings": [f"preflight JSON parse error: {exc}"],
+        "summary": [],
+    }
