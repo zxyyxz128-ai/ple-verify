@@ -19,6 +19,7 @@ install: >-
   && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
 serve: /opt/harness/venv/bin/python {src}/serve.py
 env:
+  ENABLE_ENV_PROBE: "1"
   ENABLE_PLANNER: "1"
   ENABLE_PREFLIGHT: "1"
   ENABLE_VERIFIER: "1"

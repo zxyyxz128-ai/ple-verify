@@ -12,14 +12,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Task-agnostic engineering preflight audits and domain checklists.
+"""Task-agnostic environment probe, engineering checklists, and preflight audits.
 
-This module contains zero task-specific logic or hard-coded answers. It
-generates a read-only Python audit script that runs inside the task container
-to catch mechanical deliverable bugs (missing/empty files, corrupt zips, NaN/Inf
-values, un-evaluated Excel formulas, broken IFC headers, placeholder text)
-before spending LLM verifier tokens, and provides general discipline checklists
-for structural, civil, electrical, and mechanical engineering tasks.
+Zero task-specific logic or hard-coded answers. Everything here runs read-only
+inside the task container with pure Python stdlib (gracefully using optional
+libraries if present):
+1. `build_env_probe_command`: captures a compact 1-second snapshot of project
+   files, installed engineering Python packages, CLI tools, and CPU/RAM limits
+   so the agent skips 5-15 wasted exploration turns per task.
+2. `build_checklist`: adds concise general engineering checks weighted by the
+   disciplines detected in the prompt (Mechanical, Electrical, Structural, Civil).
+3. `build_preflight_command`: catches deterministic deliverable defects (empty
+   or corrupt zips, JSON NaN/Inf, CSV/XLSX formula errors and uncached formulas,
+   malformed IFC/DXF headers, DOCX placeholders, PDF markers, Python syntax
+   errors) before spending LLM verifier tokens.
 """
 
 from __future__ import annotations
@@ -118,22 +124,24 @@ DISCIPLINE_KEYWORDS: dict[str, tuple[str, ...]] = {
 
 DISCIPLINE_CHECKLISTS: dict[str, str] = {
     "mechanical": (
-        "- Mechanical checks: verify flow/energy/mass balance, pressure drop and"
-        " velocity limits, equipment capacities, piping/duct clash clearances"
-        " (3D coordinates and elevations), and strict SI vs IP unit consistency"
-        " (GPM vs L/s, BTU/h vs kW, psi vs kPa, in vs mm)."
+        "- Mechanical/MEP checks: verify mass/flow/energy balance, pressure drop"
+        " and velocity limits, equipment sizing and LCC discount/escalation"
+        " assumptions, 3D piping/duct/cable-tray clash clearances (check grid"
+        " offsets, beam depths, and sprinkler elevations explicitly in code),"
+        " and strict SI vs IP units (GPM vs L/s, BTU/h vs kW, psi vs kPa, in vs mm)."
     ),
     "electrical": (
-        "- Electrical checks: verify ampacity and derating (ambient temp,"
-        " conduit fill, duct-bank heating), voltage drop %, short-circuit /"
-        " interrupting ratings, phase/load totals, feeder/device counts against"
-        " drawings, and exact code/spec clause citations (NEC/IEEE/utility)."
+        "- Electrical checks: verify ampacity with all derating factors (ambient"
+        " temp, conduit fill, duct-bank mutual heating, bundling), voltage drop"
+        " % (single-phase 2x vs three-phase sqrt(3)x), breaker/AIC/fault ratings,"
+        " exact drawing device/feeder counts (cross-check sheets and schedules),"
+        " and NEC/IEEE/spec clause citations matching the governing project revision."
     ),
     "structural": (
         "- Structural checks: verify load combinations (LRFD vs ASD consistency,"
-        " never mix factored and service loads), governing load path and"
-        " equilibrium (sum of reactions = applied load), diaphragm unit shear"
-        " and chord/collector forces, and deflection/drift/capacity ratios <= 1.0."
+        " never mix factored and service loads), governing load path and global"
+        " equilibrium (sum of reactions = applied forces), diaphragm unit shear"
+        " and chord/collector forces, and demand/capacity ratios <= 1.0."
     ),
     "civil": (
         "- Civil/geotech checks: verify groundwater depth, soil unit weights,"
@@ -146,11 +154,13 @@ DISCIPLINE_CHECKLISTS: dict[str, str] = {
 UNIVERSAL_CHECKLIST = (
     "- Hard-constraint rule: a single broken hard constraint (missing file,"
     " wrong path, safety/code violation, infeasible geometry, formula error)"
-    " severely caps the score. Check EVERY hard constraint explicitly.\n"
+    " caps constrained-optimization scores at 0.4. Verify EVERY hard constraint"
+    " explicitly with Python assertions.\n"
     "- Units & rounding: recompute key numbers from raw inputs using Python;"
-    " confirm units match headers and prompt requirements.\n"
-    "- Completeness: confirm every requested deliverable exists at the exact"
-    " required path/format with zero placeholder text (TODO/TBD/XX/INSERT)."
+    " confirm units match headers, tables, and prompt requirements.\n"
+    "- Deliverables: confirm exact required path (watch out for nested folders"
+    " like `/filesystem/filesystem/...`), exact format/zip layout, recalculated"
+    " spreadsheet cached values, and zero placeholder text (TODO/TBD/INSERT)."
 )
 
 
@@ -161,7 +171,7 @@ def extract_path_hints(instruction: str, workdir: str) -> list[str]:
     cleaned = raw.rstrip(".,;:)]}'\"")
     if cleaned and cleaned not in found:
       found.append(cleaned)
-  for default in (workdir, "/app/output", "/filesystem"):
+  for default in (workdir, "/app/output", "/app/files", "/filesystem"):
     if default and default not in found:
       found.append(default)
   return found[:25]
@@ -187,13 +197,77 @@ def build_checklist(instruction: str) -> str:
   return "\n".join(lines)
 
 
+def build_env_probe_command(workdir: str) -> str:
+  """Returns a fast read-only command summarizing container files and tools."""
+  wd_literal = json.dumps(workdir or "/")
+  script = f"""import importlib.util, json, os, shutil
+
+ROOTS = []
+for p in ({wd_literal}, "/app/files", "/app/output", "/filesystem"):
+  if p and os.path.isdir(p) and p not in ROOTS:
+    ROOTS.append(p)
+
+PKG_LIST = [
+  "numpy", "scipy", "pandas", "openpyxl", "xlsxwriter", "docx", "pypdf",
+  "fitz", "pdfplumber", "ezdxf", "ifcopenshell", "shapely", "trimesh",
+  "pint", "matplotlib", "PIL", "sympy", "networkx", "ortools",
+]
+CLI_LIST = [
+  "python3", "libreoffice", "soffice", "pdftotext", "pdftoppm",
+  "tesseract", "zip", "unzip", "jq", "sqlite3",
+]
+
+SKIP = {{".git", "__pycache__", "node_modules", ".venv", ".helpers_cache"}}
+files_summary = {{}}
+for root in ROOTS:
+  entries = []
+  ext_counts = {{}}
+  total = 0
+  for dirpath, dirs, files in os.walk(root):
+    dirs[:] = [d for d in sorted(dirs) if d not in SKIP]
+    depth = dirpath[len(root):].count(os.sep)
+    if depth > 3:
+      dirs[:] = []
+      continue
+    for fn in sorted(files):
+      total += 1
+      ext = os.path.splitext(fn)[1].lower() or "(noext)"
+      ext_counts[ext] = ext_counts.get(ext, 0) + 1
+      if len(entries) < 25:
+        rel = os.path.relpath(os.path.join(dirpath, fn), root)
+        try:
+          sz = os.path.getsize(os.path.join(dirpath, fn))
+        except OSError:
+          sz = -1
+        entries.append(f"{{rel}} ({{sz}}B)")
+  files_summary[root] = {{
+    "files_seen_depth3": total,
+    "ext_counts": dict(sorted(ext_counts.items(), key=lambda x: -x[1])[:12]),
+    "sample": entries,
+  }}
+
+installed_pkgs = [p for p in PKG_LIST if importlib.util.find_spec(p) is not None]
+available_cli = [c for c in CLI_LIST if shutil.which(c) is not None]
+
+print(json.dumps({{
+  "workdir": {wd_literal},
+  "cpus": os.cpu_count(),
+  "python_pkgs": installed_pkgs,
+  "cli_tools": available_cli,
+  "dirs": files_summary,
+}}, indent=2))
+"""
+  return f"python3 - <<'__PLE_PROBE__'\n{script}__PLE_PROBE__"
+
+
 def build_preflight_command(path_hints: list[str]) -> str:
   """Returns a read-only bash command running a pure-stdlib deliverable audit.
 
-  The embedded Python script checks deliverable existence, sizes, zip integrity,
-  JSON/CSV parseability, NaN/Inf values, Excel formula errors and missing cached
-  values (when openpyxl is installed), IFC header/footer/entity sanity, DOCX zip
-  structure and placeholder text, and PDF header/trailer markers.
+  Checks deliverable existence, non-zero sizes, zip integrity (including member
+  inspection), JSON/CSV parseability and NaN/Inf values, Excel formula errors
+  and uncached formula values (via openpyxl when installed), IFC and DXF
+  syntax/entity sanity, DOCX zip/placeholder checks, PDF header/trailer checks,
+  and Python syntax compilation.
   """
   hints_literal = json.dumps(path_hints)
   script = f"""import io, json, math, os, re, zipfile
@@ -215,7 +289,6 @@ def add_file(p):
   rp = os.path.realpath(p)
   if rp in seen or checked >= MAX_FILES or not os.path.isfile(rp):
     return
-  # Skip hidden cache dirs and huge dependency folders
   parts = set(rp.split(os.sep))
   if parts & {{".git", "__pycache__", "node_modules", ".venv", ".helpers_cache"}}:
     return
@@ -262,11 +335,22 @@ def inspect_bytes(label, ext, data):
       critical.append(f"{{label}}: missing END-ISO-10303-21; IFC footer (possibly truncated)")
     if "IFCPROJECT" not in txt.upper():
       critical.append(f"{{label}}: missing IFCPROJECT entity")
-    entities = len(re.findall(r"^#\\d+\\s*=", txt, re.M))
+    ids = re.findall(r"^#(\\d+)\\s*=", txt, re.M)
+    dup_ids = len(ids) - len(set(ids))
+    if dup_ids > 0:
+      critical.append(f"{{label}}: {{dup_ids}} duplicate IFC entity ID(s) detected")
     geom_hits = len(re.findall(r"IFC(?:WALL|SLAB|BEAM|COLUMN|PIPE|CABLE|DUCT|FLOW|SITE|BUILDING|SPACE|FIXTURE)", txt, re.I))
-    summary.append(f"{{label}}: IFC ok-syntax ({{len(data)}} B, ~{{entities}} entities, ~{{geom_hits}} building/MEP refs)")
+    summary.append(f"{{label}}: IFC syntax checked ({{len(data)}} B, ~{{len(ids)}} entities, dup={{dup_ids}}, geom={{geom_hits}})")
     if geom_hits == 0:
       warnings.append(f"{{label}}: no common building/MEP entities detected in IFC preview")
+  elif ext == ".dxf":
+    txt = data[:MAX_TEXT_BYTES].decode("utf-8", "replace")
+    tail = data[-512:].decode("utf-8", "replace")
+    if "SECTION" not in txt[:4096]:
+      critical.append(f"{{label}}: DXF missing SECTION marker near start")
+    if "EOF" not in tail:
+      warnings.append(f"{{label}}: DXF missing EOF marker near end")
+    summary.append(f"{{label}}: DXF checked ({{len(data)}} B)")
   elif ext == ".xlsx":
     try:
       with zipfile.ZipFile(io.BytesIO(data)) as zf:
@@ -299,10 +383,9 @@ def inspect_bytes(label, ext, data):
       if err_cells:
         critical.append(f"{{label}}: {{err_cells}} Excel formula error cell(s)")
       if blank_formula_cells:
-        warnings.append(f"{{label}}: {{blank_formula_cells}} formula cell(s) have no cached value (recalculate via LibreOffice if needed)")
+        warnings.append(f"{{label}}: {{blank_formula_cells}} formula cell(s) have no cached value (recalculate via LibreOffice)")
       summary.append(f"{{label}}: XLSX checked ({{len(data)}} B, errs={{err_cells}}, uncached_formulas={{blank_formula_cells}})")
     except ImportError:
-      # Fallback XML scan for error tokens inside sheet xml
       with zipfile.ZipFile(io.BytesIO(data)) as zf:
         for nm in zf.namelist():
           if nm.startswith("xl/worksheets/") and nm.endswith(".xml"):
@@ -377,12 +460,12 @@ def inspect_file(path, label=None):
           m_ext = os.path.splitext(info.filename)[1].lower()
           if info.file_size == 0:
             critical.append(f"{{label}}::{{info.filename}}: empty file inside zip")
-          elif m_ext in (".json", ".csv", ".tsv", ".ifc", ".xlsx", ".docx", ".pdf", ".md", ".txt", ".py") and info.file_size <= 25_000_000:
+          elif m_ext in (".json", ".csv", ".tsv", ".ifc", ".dxf", ".xlsx", ".docx", ".pdf", ".md", ".txt", ".py") and info.file_size <= 25_000_000:
             inspect_bytes(f"{{label}}::{{info.filename}}", m_ext, zf.read(info.filename))
     except Exception as exc:
       critical.append(f"{{label}}: invalid zip ({{exc}})")
     return
-  if ext in (".json", ".csv", ".tsv", ".ifc", ".xlsx", ".docx", ".pdf", ".md", ".txt", ".py") and size <= 25_000_000:
+  if ext in (".json", ".csv", ".tsv", ".ifc", ".dxf", ".xlsx", ".docx", ".pdf", ".md", ".txt", ".py") and size <= 25_000_000:
     try:
       with open(path, "rb") as fh:
         inspect_bytes(label, ext, fh.read())
@@ -391,7 +474,8 @@ def inspect_file(path, label=None):
   else:
     summary.append(f"{{label}}: exists ({{size}} B)")
 
-deliverable_exts = {{".zip", ".ifc", ".xlsx", ".docx", ".pdf", ".json", ".csv", ".tsv", ".py", ".md"}}
+deliverable_exts = {{".zip", ".ifc", ".dxf", ".xlsx", ".docx", ".pdf", ".json", ".csv", ".tsv", ".py", ".md"}}
+strict_hint_dirs = {{"/app/output", "/app/files"}}
 for hint in HINTS:
   if os.path.isfile(hint):
     add_file(hint)
@@ -406,8 +490,14 @@ for hint in HINTS:
         fp = os.path.join(root, fn)
         ext = os.path.splitext(fn)[1].lower()
         low = fp.lower()
-        # Focus on likely deliverables (paths mentioning output/submission, or exact hint dirs)
-        if ext in deliverable_exts and ("output" in low or "submission" in low or hint in ("/app/output",)):
+        # Catch both explicit output/submission folders and deliverables placed directly under hinted roots
+        is_candidate = (
+          "output" in low
+          or "submission" in low
+          or hint in strict_hint_dirs
+          or fn.lower() in ("solution.py", "model.ifc", "submission.zip")
+        )
+        if ext in deliverable_exts and is_candidate:
           add_file(fp)
 
 print(json.dumps({{

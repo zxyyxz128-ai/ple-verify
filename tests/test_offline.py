@@ -129,6 +129,17 @@ class FakeSession:
 
   async def exec(self, command: str, timeout_sec: int = 120) -> dict:
     self.exec_calls.append(command)
+    if "__PLE_PROBE__" in command:
+      return {
+          "exit_code": 0,
+          "output": json.dumps({
+              "workdir": self.workdir,
+              "cpus": 2,
+              "python_pkgs": ["numpy", "openpyxl"],
+              "cli_tools": ["python3"],
+              "dirs": {},
+          }),
+      }
     if "__PLE_AUDIT__" in command:
       return {
           "exit_code": 0,
@@ -183,6 +194,7 @@ def _cfg(**overrides) -> harness.Config:
       effort="high",
       max_output_tokens=2048,
       compact_chars=320_000,
+      enable_env_probe=True,
       enable_planner=True,
       enable_preflight=True,
       enable_verifier=True,
@@ -331,6 +343,20 @@ def test_reasoning_effort_fallback_and_mcp() -> None:
   asyncio.run(_run())
 
 
+def test_env_probe_script_runs_and_reports_json() -> None:
+  cmd = domain_checks.build_env_probe_command(str(ROOT))
+  script = cmd.split("\n", 1)[1].rsplit("__PLE_PROBE__", 1)[0]
+  proc = subprocess.run(
+      [sys.executable, "-c", script],
+      capture_output=True,
+      text=True,
+      check=True,
+  )
+  data = json.loads(proc.stdout)
+  assert "python_pkgs" in data and "cli_tools" in data and "dirs" in data, data
+  assert "python3" in data["cli_tools"] or "cpus" in data
+
+
 def test_submission_yaml_validates_with_ple_kit() -> None:
   ple_root = ROOT.parent / "ple"
   if not ple_root.exists():
@@ -349,6 +375,7 @@ def test_submission_yaml_validates_with_ple_kit() -> None:
 
 if __name__ == "__main__":
   tests = [
+      test_env_probe_script_runs_and_reports_json,
       test_preflight_script_runs_and_catches_bugs,
       test_discipline_checklist,
       test_compaction_preserves_recent_and_thinking,

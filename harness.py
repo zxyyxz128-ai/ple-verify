@@ -86,6 +86,7 @@ Rules:
 - Compute with Python code, never mentally. Double-check units at every conversion boundary.
 - Treat every hard constraint as non-negotiable: one broken hard constraint caps the score.
 - For spreadsheets (.xlsx) with formulas, recalculate cached values (e.g. LibreOffice --headless --convert-to xlsx if installed) and confirm zero error cells.
+- If a deliverable is a Python script (e.g. solution.py), execute it end-to-end inside the container and verify exit code 0 and generated outputs.
 - Write every deliverable to its EXACT required path and format, then re-open and verify it.
 - Do not stop early; finish every item in the task prompt.
 - When complete, reply without calling a tool: list each deliverable path and its key verified numerical/engineering results.
@@ -117,6 +118,7 @@ class Config:
   effort: str | None
   max_output_tokens: int
   compact_chars: int
+  enable_env_probe: bool
   enable_planner: bool
   enable_preflight: bool
   enable_verifier: bool
@@ -161,6 +163,7 @@ def load_config() -> Config:
       effort=effort,
       max_output_tokens=_env_int("MAX_OUTPUT_TOKENS", 32000, minimum=256),
       compact_chars=_env_int("COMPACT_CHARS", 320_000, minimum=20_000),
+      enable_env_probe=_env_bool("ENABLE_ENV_PROBE", True),
       enable_planner=_env_bool("ENABLE_PLANNER", True),
       enable_preflight=_env_bool("ENABLE_PREFLIGHT", True),
       enable_verifier=_env_bool("ENABLE_VERIFIER", True),
@@ -615,6 +618,19 @@ def _conversation(system: str, session: Any, prompt: str, checklist: str) -> lis
   ]
 
 
+async def run_env_probe(session: Any) -> str:
+  """Runs the zero-token read-only container environment snapshot."""
+  cmd = domain_checks.build_env_probe_command(session.workdir)
+  try:
+    result = await session.exec(cmd, timeout_sec=30)
+  except Exception as exc:
+    await session.log(f"env_probe skipped: {exc}")
+    return ""
+  out = clip((result.get("output") or "").strip(), limit=6_000)
+  await session.log(f"env_probe: {len(out)} chars")
+  return out
+
+
 async def run_preflight(session: Any, instruction: str) -> dict[str, Any]:
   """Runs the zero-token read-only deliverable audit inside the container."""
   hints = domain_checks.extract_path_hints(instruction, session.workdir)
@@ -685,20 +701,28 @@ async def solve(
     time_ok = left is None or (left - wrap_up) >= min_sec
     return turns_ok and time_ok
 
+  # 0. Optional zero-token Environment Probe (skips wasted exploration turns)
+  env_snapshot = await run_env_probe(session) if cfg.enable_env_probe else ""
+  env_block = (
+      f"\n\n## Container Environment Snapshot\n```json\n{env_snapshot}\n```"
+      if env_snapshot
+      else ""
+  )
+
   # 1. Optional Planner (read-only exploration + hard-constraint mapping)
   plan = ""
   if cfg.enable_planner and has_time(until(1.0 - PLAN_SHARE)):
     plan, _ = await run_agent(
         session,
         state,
-        _conversation(PLANNER_PROMPT, session, task, checklist),
+        _conversation(PLANNER_PROMPT, session, task + env_block, checklist),
         read_only_tools,
         until(1.0 - PLAN_SHARE),
     )
     await session.log(f"plan: {plan[:1000]}")
 
   # 2. Worker (executes the task and creates deliverables)
-  worker_prompt = f"{task}\n\n## Plan\n{plan}" if plan else task
+  worker_prompt = f"{task}{env_block}\n\n## Plan\n{plan}" if plan else task + env_block
   work = _conversation(WORKER_PROMPT, session, worker_prompt, checklist)
   worker_until = until(CHECK_SHARE) if cfg.enable_verifier else effective_wrap_up
   summary, _ = await run_agent(

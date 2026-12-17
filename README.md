@@ -36,6 +36,7 @@ uv run python -m kit artifacts ../my-harness
 
 ## Ablation Switches (`env:` in `submission.yaml`)
 
+- `ENABLE_ENV_PROBE` (`"1"`/`"0"`) — toggle zero-token container snapshot (files, Python packages, CLI tools)
 - `ENABLE_PLANNER` (`"1"`/`"0"`) — toggle read-only planner
 - `ENABLE_PREFLIGHT` (`"1"`/`"0"`) — toggle deterministic preflight audit
 - `ENABLE_VERIFIER` (`"1"`/`"0"`) — toggle independent verifier + fix loop
