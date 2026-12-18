@@ -88,7 +88,7 @@ Rules:
 - Compute everything with Python, never mentally. Double-check units at every conversion boundary, sum all cost/quantity line items completely (do not drop connections, accessories, or tie-downs), and assert every hard constraint explicitly.
 - For spreadsheets (.xlsx) with formulas, recalculate cached values (e.g. LibreOffice --headless --convert-to xlsx if installed) and confirm zero error cells.
 - If a deliverable is a Python script (e.g. solution.py), execute it end-to-end inside the container and verify exit code 0 and generated outputs.
-- Write every deliverable to its EXACT required path and format, then re-open the final saved files in Python and quote ONLY numbers printed from the actual files — never estimate or invent counts/totals in your summary.
+- Write every deliverable to its EXACT required path and format (watch out when `task.md` sits inside a task subfolder like `<task_dir>/task.md` — `output/submission.zip` means `<task_dir>/output/submission.zip`, NOT `/filesystem/output/submission.zip`!), then re-open the final saved files in Python and quote ONLY numbers printed from the actual files — never estimate or invent counts/totals in your summary.
 - When complete, reply without calling a tool: list each deliverable path and its verified numbers read straight from the saved deliverables.
 
 Domain reminders:
@@ -623,9 +623,9 @@ def _conversation(system: str, session: Any, prompt: str, checklist: str) -> lis
   ]
 
 
-async def run_env_probe(session: Any) -> str:
+async def run_env_probe(session: Any, instruction: str = "") -> str:
   """Runs the zero-token read-only container environment snapshot."""
-  cmd = domain_checks.build_env_probe_command(session.workdir)
+  cmd = domain_checks.build_env_probe_command(session.workdir, instruction)
   try:
     result = await session.exec(cmd, timeout_sec=30)
   except Exception as exc:
@@ -639,7 +639,8 @@ async def run_env_probe(session: Any) -> str:
 async def run_preflight(session: Any, instruction: str) -> dict[str, Any]:
   """Runs the zero-token read-only deliverable audit inside the container."""
   hints = domain_checks.extract_path_hints(instruction, session.workdir)
-  cmd = domain_checks.build_preflight_command(hints)
+  expected = domain_checks.extract_deliverable_paths(instruction)
+  cmd = domain_checks.build_preflight_command(hints, expected)
   try:
     result = await session.exec(cmd, timeout_sec=60)
   except Exception as exc:
@@ -707,7 +708,7 @@ async def solve(
     return turns_ok and time_ok
 
   # 0. Optional zero-token Environment Probe (skips wasted exploration turns)
-  env_snapshot = await run_env_probe(session) if cfg.enable_env_probe else ""
+  env_snapshot = await run_env_probe(session, task) if cfg.enable_env_probe else ""
   env_block = (
       f"\n\n## Container Environment Snapshot\n```json\n{env_snapshot}\n```"
       if env_snapshot

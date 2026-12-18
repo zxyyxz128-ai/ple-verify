@@ -170,6 +170,25 @@ UNIVERSAL_CHECKLIST = (
 )
 
 
+def extract_deliverable_paths(instruction: str) -> list[str]:
+  """Extracts likely required deliverable paths (absolute) from the prompt."""
+  found: list[str] = []
+  for raw in PATH_HINT_RE.findall(instruction or ""):
+    cleaned = raw.rstrip(".,;:)]}'\"")
+    low = cleaned.lower()
+    base = low.rsplit("/", 1)[-1]
+    is_output_path = (
+        "/output/" in low
+        or low.endswith("/output")
+        or "/submission/" in low
+        or low.endswith("/submission")
+        or base in ("submission.zip", "model.ifc", "solution.py")
+    )
+    if is_output_path and cleaned not in found:
+      found.append(cleaned)
+  return found[:15]
+
+
 def extract_path_hints(instruction: str, workdir: str) -> list[str]:
   """Extracts plausible output/work directory paths from the task prompt."""
   found: list[str] = []
@@ -203,9 +222,10 @@ def build_checklist(instruction: str) -> str:
   return "\n".join(lines)
 
 
-def build_env_probe_command(workdir: str) -> str:
+def build_env_probe_command(workdir: str, instruction: str = "") -> str:
   """Returns a fast read-only command summarizing container files and tools."""
   wd_literal = json.dumps(workdir or "/")
+  deliv_literal = json.dumps(extract_deliverable_paths(instruction))
   script = f"""import importlib.util, json, os, shutil
 
 ROOTS = []
@@ -215,7 +235,7 @@ for p in ({wd_literal}, "/app/files", "/app/output", "/filesystem"):
 
 PKG_LIST = [
   "numpy", "scipy", "pandas", "openpyxl", "xlsxwriter", "docx", "pypdf",
-  "fitz", "pdfplumber", "ezdxf", "ifcopenshell", "shapely", "trimesh",
+  "fitz", "pymupdf", "pdfplumber", "ezdxf", "ifcopenshell", "shapely", "trimesh",
   "pint", "matplotlib", "PIL", "sympy", "networkx", "ortools",
 ]
 CLI_LIST = [
@@ -225,6 +245,7 @@ CLI_LIST = [
 
 SKIP = {{".git", "__pycache__", "node_modules", ".venv", ".helpers_cache"}}
 files_summary = {{}}
+task_output_dirs = []
 for root in ROOTS:
   entries = []
   ext_counts = {{}}
@@ -232,6 +253,10 @@ for root in ROOTS:
   for dirpath, dirs, files in os.walk(root):
     dirs[:] = [d for d in sorted(dirs) if d not in SKIP]
     depth = dirpath[len(root):].count(os.sep)
+    if "output" in dirs and ("task.md" in files or "instructions.md" in files or "prompt.md" in files):
+      cand = os.path.join(dirpath, "output")
+      if cand not in task_output_dirs:
+        task_output_dirs.append(cand)
     if depth > 3:
       dirs[:] = []
       continue
@@ -258,6 +283,8 @@ available_cli = [c for c in CLI_LIST if shutil.which(c) is not None]
 print(json.dumps({{
   "workdir": {wd_literal},
   "cpus": os.cpu_count(),
+  "expected_deliverable_paths": {deliv_literal},
+  "task_output_dirs_next_to_task_md": task_output_dirs,
   "python_pkgs": installed_pkgs,
   "cli_tools": available_cli,
   "dirs": files_summary,
@@ -266,19 +293,25 @@ print(json.dumps({{
   return f"python3 - <<'__PLE_PROBE__'\n{script}__PLE_PROBE__"
 
 
-def build_preflight_command(path_hints: list[str]) -> str:
+def build_preflight_command(
+    path_hints: list[str],
+    expected_paths: list[str] | None = None,
+) -> str:
   """Returns a read-only bash command running a pure-stdlib deliverable audit.
 
-  Checks deliverable existence, non-zero sizes, zip integrity (including member
-  inspection), JSON/CSV parseability and NaN/Inf values, Excel formula errors
-  and uncached formula values (via openpyxl when installed), IFC and DXF
-  syntax/entity sanity, DOCX zip/placeholder checks, PDF header/trailer checks,
-  and Python syntax compilation.
+  Checks exact required deliverable placement (catching empty `output/` folders
+  beside `task.md` when deliverables were mistakenly written one level up),
+  non-zero sizes, zip integrity (including member inspection), JSON/CSV
+  parseability and NaN/Inf values, Excel formula errors and uncached formulas,
+  IFC and DXF syntax/entity sanity, DOCX zip/placeholder checks, PDF
+  header/trailer checks, and Python syntax compilation.
   """
   hints_literal = json.dumps(path_hints)
+  expected_literal = json.dumps(expected_paths or [])
   script = f"""import io, json, math, os, re, zipfile
 
 HINTS = {hints_literal}
+EXPECTED = {expected_literal}
 ERR_TOKENS = ("#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!")
 PLACEHOLDER_RE = re.compile(r"\\b(?:TODO|TBD|FIXME|LOREM IPSUM)\\b|\\[INSERT[^\\]]*\\]", re.I)
 MAX_FILES = 150
@@ -289,6 +322,63 @@ warnings = []
 summary = []
 seen = set()
 checked = 0
+basename_index = {{}}
+
+def index_roots():
+  skip = {{".git", "__pycache__", "node_modules", ".venv", ".helpers_cache"}}
+  for base_root in ("/filesystem", "/app"):
+    if not os.path.isdir(base_root):
+      continue
+    for r, dirs, files in os.walk(base_root):
+      dirs[:] = [d for d in sorted(dirs) if d not in skip]
+      if r[len(base_root):].count(os.sep) > 4:
+        dirs[:] = []
+        continue
+      for fn in files:
+        fp = os.path.join(r, fn)
+        basename_index.setdefault(fn.lower(), []).append(fp)
+
+def check_expected_placement():
+  # 1. Explicit absolute deliverable paths extracted from the prompt
+  for ep in EXPECTED:
+    if ep.endswith("/output") or ep.endswith("/submission"):
+      if not os.path.isdir(ep) or not any(os.scandir(ep)):
+        critical.append(f"MISSING_REQUIRED_DIR: {{ep}} is missing or empty")
+    else:
+      if not os.path.isfile(ep) or os.path.getsize(ep) == 0:
+        bn = os.path.basename(ep).lower()
+        elsewhere = [p for p in basename_index.get(bn, []) if os.path.realpath(p) != os.path.realpath(ep)]
+        if elsewhere:
+          critical.append(
+              f"WRONG_PATH: required file {{ep}} is missing/empty, but matching file(s) exist at {{elsewhere[:5]}}"
+          )
+        else:
+          critical.append(f"MISSING_REQUIRED_FILE: {{ep}} is missing or empty")
+
+  # 2. Catch relative `output/` trap: task folder contains task.md + EMPTY output/
+  #    while outputs were mistakenly written to /filesystem/output/ or /app/output/
+  skip = {{".git", "__pycache__", "node_modules", ".venv", ".helpers_cache"}}
+  parent_nonempty = []
+  for up in ("/filesystem/output", "/app/output"):
+    if os.path.isdir(up) and any(os.scandir(up)):
+      parent_nonempty.append(up)
+  for base_root in ("/filesystem", "/app"):
+    if not os.path.isdir(base_root):
+      continue
+    for r, dirs, files in os.walk(base_root):
+      dirs[:] = [d for d in sorted(dirs) if d not in skip]
+      if r[len(base_root):].count(os.sep) > 3:
+        dirs[:] = []
+        continue
+      if "output" in dirs and ("task.md" in files or "instructions.md" in files or "prompt.md" in files):
+        t_out = os.path.join(r, "output")
+        if not any(os.scandir(t_out)) and parent_nonempty:
+          critical.append(
+              f"MISPLACED_OUTPUT: task output folder {{t_out}} (next to task.md) is EMPTY, "
+              f"while files were written to {{parent_nonempty}}! Put deliverables in the exact required task output folder."
+          )
+        elif not any(os.scandir(t_out)):
+          warnings.append(f"EMPTY_TASK_OUTPUT_DIR: {{t_out}} (next to task.md) is empty")
 
 def add_file(p):
   global checked
@@ -480,6 +570,8 @@ def inspect_file(path, label=None):
   else:
     summary.append(f"{{label}}: exists ({{size}} B)")
 
+index_roots()
+check_expected_placement()
 deliverable_exts = {{".zip", ".ifc", ".dxf", ".xlsx", ".docx", ".pdf", ".json", ".csv", ".tsv", ".py", ".md"}}
 strict_hint_dirs = {{"/app/output", "/app/files"}}
 for hint in HINTS:

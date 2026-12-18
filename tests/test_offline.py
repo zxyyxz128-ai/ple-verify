@@ -357,6 +357,36 @@ def test_env_probe_script_runs_and_reports_json() -> None:
   assert "python3" in data["cli_tools"] or "cpus" in data
 
 
+def test_preflight_catches_wrong_path_and_empty_output_dir() -> None:
+  with tempfile.TemporaryDirectory() as tmp:
+    fs_root = pathlib.Path(tmp) / "filesystem"
+    task_dir = fs_root / "sample_task_dir"
+    (task_dir / "output").mkdir(parents=True)
+    (task_dir / "task.md").write_text("Write output/submission.zip", encoding="utf-8")
+    wrong_out = fs_root / "output"
+    wrong_out.mkdir(parents=True)
+    wrong_zip = wrong_out / "submission.zip"
+    with zipfile.ZipFile(wrong_zip, "w") as zf:
+      zf.writestr("report.md", "ok")
+
+    expected = [str(task_dir / "output" / "submission.zip")]
+    cmd = domain_checks.build_preflight_command([str(fs_root)], expected)
+    script = cmd.split("\n", 1)[1].rsplit("__PLE_AUDIT__", 1)[0]
+    # Point the script's root scanner at our temp dir instead of /filesystem
+    script = script.replace('("/filesystem", "/app")', f'({json.dumps(str(fs_root))},)')
+    script = script.replace('("/filesystem/output", "/app/output")', f'({json.dumps(str(wrong_out))},)')
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    report = domain_checks.parse_preflight_output(proc.stdout)
+    crit = "\n".join(report["critical"])
+    assert "WRONG_PATH" in crit, report
+    assert "MISPLACED_OUTPUT" in crit, report
+
+
 def test_submission_yaml_validates_with_ple_kit() -> None:
   ple_root = ROOT.parent / "ple"
   if not ple_root.exists():
@@ -377,6 +407,7 @@ if __name__ == "__main__":
   tests = [
       test_env_probe_script_runs_and_reports_json,
       test_preflight_script_runs_and_catches_bugs,
+      test_preflight_catches_wrong_path_and_empty_output_dir,
       test_discipline_checklist,
       test_compaction_preserves_recent_and_thinking,
       test_empty_verifier_does_not_silently_pass,
