@@ -45,6 +45,7 @@ if "websockets" not in sys.modules:
     sys.modules["websockets.asyncio.server"] = ws_server
     sys.modules["websockets.exceptions"] = ws_exc
 
+import container_tools
 import domain_checks
 import harness
 
@@ -192,9 +193,13 @@ def _cfg(**overrides) -> harness.Config:
   base = dict(
       model="test-model",
       effort="high",
+      planner_effort="high",
+      worker_effort="high",
+      verifier_effort="high",
       max_output_tokens=2048,
       compact_chars=320_000,
       enable_env_probe=True,
+      enable_container_tools=True,
       enable_planner=True,
       enable_preflight=True,
       enable_verifier=True,
@@ -387,6 +392,31 @@ def test_preflight_catches_wrong_path_and_empty_output_dir() -> None:
     assert "MISPLACED_OUTPUT" in crit, report
 
 
+def test_container_tools_cli_works() -> None:
+  with tempfile.TemporaryDirectory() as tmp:
+    tp = pathlib.Path(tmp) / "ple_tools.py"
+    tp.write_text(container_tools.HELPER_SCRIPT, encoding="utf-8")
+    zp = pathlib.Path(tmp) / "sample.zip"
+    with zipfile.ZipFile(zp, "w") as zf:
+      zf.writestr("a.txt", "hello")
+    doc = pathlib.Path(tmp) / "sample.docx"
+    with zipfile.ZipFile(doc, "w") as zf:
+      zf.writestr(
+          "word/document.xml",
+          "<w:document><w:body><w:p>Bearing capacity verified.</w:p></w:body></w:document>",
+      )
+    ifc = pathlib.Path(tmp) / "sample.ifc"
+    ifc.write_text("ISO-10303-21;\n#1=IFCPROJECT('1');\n#2=IFCWALL('2');\nEND-ISO-10303-21;\n", encoding="utf-8")
+    for args in (
+        ["inventory", tmp],
+        ["zip", str(zp)],
+        ["docx", str(doc)],
+        ["ifc", str(ifc)],
+    ):
+      p = subprocess.run([sys.executable, str(tp)] + args, capture_output=True, text=True, check=True)
+      assert p.stdout.strip(), (args, p.stderr)
+
+
 def test_submission_yaml_validates_with_ple_kit() -> None:
   ple_root = ROOT.parent / "ple"
   if not ple_root.exists():
@@ -406,6 +436,7 @@ def test_submission_yaml_validates_with_ple_kit() -> None:
 if __name__ == "__main__":
   tests = [
       test_env_probe_script_runs_and_reports_json,
+      test_container_tools_cli_works,
       test_preflight_script_runs_and_catches_bugs,
       test_preflight_catches_wrong_path_and_empty_output_dir,
       test_discipline_checklist,

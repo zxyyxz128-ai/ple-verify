@@ -20,6 +20,7 @@ install: >-
 serve: /opt/harness/venv/bin/python {src}/serve.py
 env:
   ENABLE_ENV_PROBE: "1"
+  ENABLE_CONTAINER_TOOLS: "1"
   ENABLE_PLANNER: "1"
   ENABLE_PREFLIGHT: "1"
   ENABLE_VERIFIER: "1"

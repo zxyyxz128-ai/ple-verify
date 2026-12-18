@@ -41,6 +41,7 @@ import os
 import re
 from typing import Any
 
+import container_tools
 import domain_checks
 import taskbridge
 
@@ -118,9 +119,13 @@ class Config:
 
   model: str
   effort: str | None
+  planner_effort: str | None
+  worker_effort: str | None
+  verifier_effort: str | None
   max_output_tokens: int
   compact_chars: int
   enable_env_probe: bool
+  enable_container_tools: bool
   enable_planner: bool
   enable_preflight: bool
   enable_verifier: bool
@@ -148,24 +153,30 @@ def _env_int(name: str, default: int, minimum: int = 0) -> int:
     return default
 
 
+def _parse_effort(env_name: str, fallback: str | None) -> str | None:
+  raw = os.environ.get(env_name, "").strip().lower()
+  if raw in ("none", "off", "omit", "default"):
+    return None
+  return raw or fallback
+
+
 def load_config() -> Config:
   """Reads runtime configuration from environment variables."""
   model = os.environ["MODEL_NAME"]
-  raw_effort = os.environ.get("REASONING_EFFORT", "").strip().lower()
-  if raw_effort in ("none", "off", "omit", "default"):
-    effort: str | None = None
-  elif raw_effort:
-    effort = raw_effort
-  else:
-    effort = (
-        "max" if any(m in model.lower() for m in MAX_EFFORT_MODELS) else "high"
-    )
+  default_effort = (
+      "max" if any(m in model.lower() for m in MAX_EFFORT_MODELS) else "high"
+  )
+  effort = _parse_effort("REASONING_EFFORT", default_effort)
   return Config(
       model=model,
       effort=effort,
+      planner_effort=_parse_effort("PLANNER_EFFORT", effort),
+      worker_effort=_parse_effort("WORKER_EFFORT", effort),
+      verifier_effort=_parse_effort("VERIFIER_EFFORT", effort),
       max_output_tokens=_env_int("MAX_OUTPUT_TOKENS", 32000, minimum=256),
       compact_chars=_env_int("COMPACT_CHARS", 320_000, minimum=20_000),
       enable_env_probe=_env_bool("ENABLE_ENV_PROBE", True),
+      enable_container_tools=_env_bool("ENABLE_CONTAINER_TOOLS", True),
       enable_planner=_env_bool("ENABLE_PLANNER", True),
       enable_preflight=_env_bool("ENABLE_PREFLIGHT", True),
       enable_verifier=_env_bool("ENABLE_VERIFIER", True),
@@ -380,6 +391,7 @@ async def _call_model(
     messages: list[dict[str, Any]],
     tools: list[dict[str, Any]],
     wrap_up: bool,
+    effort: str | None = None,
 ) -> tuple[dict[str, Any], str, str, dict[str, int] | None]:
   """Calls the chat-completions endpoint (buffered or streaming).
 
@@ -396,8 +408,9 @@ async def _call_model(
     kwargs["max_tokens"] = cfg.max_output_tokens
   else:
     kwargs["max_completion_tokens"] = cfg.max_output_tokens
-  if cfg.effort and not state.drop_reasoning_effort:
-    kwargs["reasoning_effort"] = cfg.effort
+  active_effort = cfg.effort if effort is None else effort
+  if active_effort and not state.drop_reasoning_effort:
+    kwargs["reasoning_effort"] = active_effort
 
   if not cfg.use_streaming:
     reply = await state.client.chat.completions.create(**kwargs)
@@ -527,6 +540,7 @@ async def run_agent(
     until: float,
     *,
     final: bool = False,
+    effort: str | None = None,
 ) -> tuple[str, int]:
   """Runs one role's tool-calling loop until completion or deadline.
 
@@ -556,7 +570,7 @@ async def run_agent(
 
     try:
       turn, content, finish, usage = await asyncio.wait_for(
-          _call_model(state, messages, tools, wrap_up),
+          _call_model(state, messages, tools, wrap_up, effort=effort),
           timeout,
       )
     except asyncio.TimeoutError:
@@ -621,6 +635,19 @@ def _conversation(system: str, session: Any, prompt: str, checklist: str) -> lis
       },
       {"role": "user", "content": prompt},
   ]
+
+
+async def inject_container_tools(session: Any) -> bool:
+  """Writes `/tmp/ple_tools.py` inside the task container (never touches deliverables)."""
+  try:
+    await session.write_file(
+        container_tools.CONTAINER_TOOL_PATH, container_tools.HELPER_SCRIPT
+    )
+    await session.log(f"injected {container_tools.CONTAINER_TOOL_PATH}")
+    return True
+  except Exception as exc:
+    await session.log(f"container_tools injection skipped: {exc}")
+    return False
 
 
 async def run_env_probe(session: Any, instruction: str = "") -> str:
@@ -707,13 +734,21 @@ async def solve(
     time_ok = left is None or (left - wrap_up) >= min_sec
     return turns_ok and time_ok
 
-  # 0. Optional zero-token Environment Probe (skips wasted exploration turns)
+  # 0. Optional zero-token Environment Probe + reusable CLI toolkit in /tmp
+  tools_ready = (
+      await inject_container_tools(session) if cfg.enable_container_tools else False
+  )
+  tools_block = (
+      f"\n\n## Pre-Installed Container Helper\n{container_tools.install_note()}"
+      if tools_ready
+      else ""
+  )
   env_snapshot = await run_env_probe(session, task) if cfg.enable_env_probe else ""
   env_block = (
       f"\n\n## Container Environment Snapshot\n```json\n{env_snapshot}\n```"
       if env_snapshot
       else ""
-  )
+  ) + tools_block
 
   # 1. Optional Planner (read-only exploration + hard-constraint mapping)
   plan = ""
@@ -724,6 +759,7 @@ async def solve(
         _conversation(PLANNER_PROMPT, session, task + env_block, checklist),
         read_only_tools,
         until(1.0 - PLAN_SHARE),
+        effort=cfg.planner_effort,
     )
     await session.log(f"plan: {plan[:1000]}")
 
@@ -732,7 +768,13 @@ async def solve(
   work = _conversation(WORKER_PROMPT, session, worker_prompt, checklist)
   worker_until = until(CHECK_SHARE) if cfg.enable_verifier else effective_wrap_up
   summary, _ = await run_agent(
-      session, state, work, worker_tools, worker_until, final=True
+      session,
+      state,
+      work,
+      worker_tools,
+      worker_until,
+      final=True,
+      effort=cfg.worker_effort,
   )
 
   # 3. Preflight Audit -> Independent Verifier -> Targeted Fix Loop
@@ -759,6 +801,7 @@ async def solve(
         _conversation(VERIFIER_PROMPT, session, review_prompt, checklist),
         read_only_tools,
         verifier_until,
+        effort=cfg.verifier_effort,
     )
     await session.log(f"verifier r{round_idx + 1} (tools={v_tools}): {verdict[:1000]}")
 
@@ -805,7 +848,13 @@ async def solve(
         effective_wrap_up if round_idx == cfg.max_fix_rounds - 1 else verifier_until
     )
     new_summary, _ = await run_agent(
-        session, state, work, worker_tools, fix_until, final=True
+        session,
+        state,
+        work,
+        worker_tools,
+        fix_until,
+        final=True,
+        effort=cfg.worker_effort,
     )
     summary = new_summary or summary
 
