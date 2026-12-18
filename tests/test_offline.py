@@ -417,6 +417,37 @@ def test_container_tools_cli_works() -> None:
       assert p.stdout.strip(), (args, p.stderr)
 
 
+def test_milestone_nudge_and_nonempty_fallback() -> None:
+  async def _run():
+    sess = FakeSession("Write /app/output/report.md")
+    client = FakeClient([
+        FakeReply("", tool_calls=[{
+            "id": "t1", "type": "function",
+            "function": {"name": "bash", "arguments": '{"command": "echo 1"}'},
+        }]),
+        FakeReply("", tool_calls=[{
+            "id": "t2", "type": "function",
+            "function": {"name": "bash", "arguments": '{"command": "echo 2"}'},
+        }]),
+        FakeReply("", tool_calls=[{
+            "id": "t3", "type": "function",
+            "function": {"name": "bash", "arguments": '{"command": "echo 3"}'},
+        }]),
+        # Hit wrap-up with empty reply -> fallback must still be non-empty!
+        FakeReply(""),
+    ])
+    out = await harness.solve(
+        sess,
+        client=client,
+        config=_cfg(enable_planner=False, enable_verifier=False, max_turns=4),
+    )
+    assert out.strip(), "final message must not be empty"
+    all_msgs = json.dumps(client.chat.completions.calls[-1]["messages"])
+    assert "MILESTONE" in all_msgs, "expected 50% turn milestone nudge"
+
+  asyncio.run(_run())
+
+
 def test_submission_yaml_validates_with_ple_kit() -> None:
   ple_root = ROOT.parent / "ple"
   if not ple_root.exists():
@@ -443,6 +474,7 @@ if __name__ == "__main__":
       test_compaction_preserves_recent_and_thinking,
       test_empty_verifier_does_not_silently_pass,
       test_reasoning_effort_fallback_and_mcp,
+      test_milestone_nudge_and_nonempty_fallback,
       test_submission_yaml_validates_with_ple_kit,
   ]
   for fn in tests:

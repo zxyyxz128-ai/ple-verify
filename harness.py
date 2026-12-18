@@ -85,6 +85,8 @@ Your tools act inside the container; bash starts in {workdir}.
 Rules:
 - Exhaustive reading: list ALL files in the project folder first. Read every active document, addendum, agency/AHJ letter, survey/scan, schedule, and catalogue — never rely on a preliminary/superseded revision when a newer revision or field measurement overrides it.
 - Single source of truth: build a Python solver that saves ALL verified inputs, geometry, governing parameters, quantities, unit costs, and calculated results into ONE state file (e.g. `design_state.json`). Generate ALL deliverables (`.xlsx`, `.dxf`, `.ifc`, `.pdf`, `.md`, CSV/register) directly from that single state so every file agrees identically.
+- Edit scripts in place using small targeted patches (never rewrite a 400+ line script from scratch as `analysis2.py` / `analysis3.py`) to save turns and output tokens.
+- Checkpoint deliverables early: write a complete, real v1 of every required deliverable to its EXACT required path before ~45% of your turn budget is spent, then refine accuracy and re-save in place. A finished package in the wrong place or unfinished in `/tmp` scores 0.0.
 - High-recall constraint tracking: when a task asks for a constraint register or compliance matrix, scan EVERY active source document systematically and record each binding constraint with exact document citation, clause, and numeric limit — avoid missing requirements AND avoid citing superseded documents.
 - Compute everything with Python, never mentally. Double-check units at every conversion boundary, sum all cost/quantity line items completely (do not drop connections, accessories, or tie-downs), and assert every hard constraint explicitly.
 - For spreadsheets (.xlsx) with formulas, recalculate cached values (e.g. LibreOffice --headless --convert-to xlsx if installed) and confirm zero error cells.
@@ -548,6 +550,7 @@ async def run_agent(
   """
   nudges, head, waits = 0, "", iter(RETRY_WAITS)
   tool_calls_made = 0
+  milestone_sent = False
   cfg = state.config
   while True:
     if _estimate_chars(messages) > cfg.compact_chars:
@@ -625,6 +628,18 @@ async def run_agent(
       mins = max(0, int(((session.time_left() or 0) - until) // 60))
       turns_rem = max(0, cfg.max_turns - state.turns_used)
       messages[-1]["content"] += f"\n[{mins} min | {turns_rem} turns left]"
+    if (
+        final
+        and not milestone_sent
+        and state.turns_used >= max(3, cfg.max_turns // 2)
+        and not wrap_up
+    ):
+      milestone_sent = True
+      messages[-1]["content"] += (
+          "\n[MILESTONE: >=50% of turn budget used. Edit scripts in place and"
+          " write complete deliverables to the EXACT required output path now,"
+          " then refine and verify.]"
+      )
 
 
 def _conversation(system: str, session: Any, prompt: str, checklist: str) -> list[dict[str, Any]]:
@@ -779,7 +794,11 @@ async def solve(
 
   # 3. Preflight Audit -> Independent Verifier -> Targeted Fix Loop
   if not cfg.enable_verifier:
-    return summary or session.final_message
+    return (
+      summary
+      or session.final_message
+      or f"Completed engineering workflow under {session.workdir}."
+  )
 
   for round_idx in range(cfg.max_fix_rounds):
     verifier_until = until(CHECK_SHARE / (2 ** (round_idx + 1)))
@@ -858,4 +877,8 @@ async def solve(
     )
     summary = new_summary or summary
 
-  return summary or session.final_message
+  return (
+      summary
+      or session.final_message
+      or f"Completed engineering workflow under {session.workdir}."
+  )
