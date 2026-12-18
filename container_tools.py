@@ -19,6 +19,7 @@ single reliable CLI inside any Linux task container so it stops wasting turns
 on missing-library ImportErrors or rewriting PDF/IFC/DXF/XLSX/DOCX parsers:
 
   python3 /tmp/ple_tools.py inventory <dir>
+  python3 /tmp/ple_tools.py batch_peek <dir> [--chars 450]
   python3 /tmp/ple_tools.py pdf <file.pdf> [--start 1] [--end 5]
   python3 /tmp/ple_tools.py docx <file.docx>
   python3 /tmp/ple_tools.py xlsx <file.xlsx> [--sheet NAME] [--rows 20]
@@ -69,6 +70,64 @@ def cmd_inventory(root):
     print(f"  {rel} ({sz} B)")
   if len(rows) > 200:
     print(f"  ... ({len(rows) - 200} more files)")
+  return 0
+
+
+def cmd_batch_peek(root, chars=450):
+  """Prints filename, size, and a short text preview of every doc under root."""
+  if not os.path.isdir(root):
+    print(f"ERROR: not a directory: {root}")
+    return 1
+  doc_exts = {".pdf", ".docx", ".md", ".txt", ".csv", ".tsv", ".json", ".xml", ".xlsx"}
+  files = []
+  for r, dirs, fns in os.walk(root):
+    dirs[:] = [d for d in sorted(dirs) if d not in SKIP_DIRS]
+    for fn in sorted(fns):
+      ext = os.path.splitext(fn)[1].lower()
+      if ext in doc_exts:
+        files.append(os.path.join(r, fn))
+  print(f"BATCH_PEEK {root}: {len(files)} readable doc(s)")
+  for fp in files[:80]:
+    rel = os.path.relpath(fp, root)
+    ext = os.path.splitext(fp)[1].lower()
+    sz = os.path.getsize(fp) if os.path.exists(fp) else -1
+    snippet = ""
+    try:
+      if ext in {".md", ".txt", ".csv", ".tsv", ".json", ".xml"}:
+        with open(fp, "r", encoding="utf-8", errors="replace") as fh:
+          snippet = fh.read(chars * 2)
+      elif ext == ".docx":
+        with zipfile.ZipFile(fp) as zf:
+          raw = zf.read("word/document.xml").decode("utf-8", "replace")
+        snippet = re.sub(r"<[^>]+>", " ", raw)
+      elif ext == ".xlsx":
+        import openpyxl
+        wb = openpyxl.load_workbook(fp, read_only=True, data_only=True)
+        parts = [f"sheets={wb.sheetnames}"]
+        for sn in wb.sheetnames[:3]:
+          row1 = next(wb[sn].iter_rows(values_only=True), None)
+          if row1:
+            parts.append(f"{sn}:{list(row1)[:8]}")
+        wb.close()
+        snippet = " | ".join(parts)
+      elif ext == ".pdf":
+        if shutil.which("pdftotext"):
+          p = subprocess.run(["pdftotext", "-f", "1", "-l", "1", fp, "-"], capture_output=True, text=True, timeout=10)
+          snippet = p.stdout
+        else:
+          try:
+            import pymupdf as _fitz
+          except ImportError:
+            import fitz as _fitz
+          d = _fitz.open(fp)
+          snippet = f"({len(d)}p) " + (d[0].get_text("text") if len(d) else "")
+          d.close()
+    except Exception as exc:
+      snippet = f"[preview error: {exc}]"
+    snippet = re.sub(r"\s+", " ", snippet).strip()[:chars]
+    print(f"- {rel} ({sz} B): {snippet}")
+  if len(files) > 80:
+    print(f"... ({len(files) - 80} more docs omitted)")
   return 0
 
 
@@ -292,6 +351,9 @@ def main(argv):
   sub, path = argv[1], argv[2]
   if sub == "inventory":
     return cmd_inventory(path)
+  if sub == "batch_peek":
+    ch = int(argv[argv.index("--chars") + 1]) if "--chars" in argv else 450
+    return cmd_batch_peek(path, ch)
   if sub == "pdf":
     st = int(argv[argv.index("--start") + 1]) if "--start" in argv else 1
     en = int(argv[argv.index("--end") + 1]) if "--end" in argv else 10
@@ -323,8 +385,9 @@ def install_note() -> str:
   """One-line prompt hint describing the injected `/tmp/ple_tools.py` helper."""
   return (
       "Helper CLI available at `/tmp/ple_tools.py` (prefer it over writing"
-      " ad-hoc parser scripts): `inventory <dir>`, `pdf <f> [--start N --end M]`"
-      " (auto-picks pymupdf/fitz/pdfplumber/pypdf/pdftotext), `docx <f>`,"
+      " ad-hoc parser scripts): `inventory <dir>`, `batch_peek <dir> [--chars 450]`"
+      " (triage ALL project docs/PDFs/DOCX/XLSX/CSVs in ONE call so zero files"
+      " are skipped!), `pdf <f> [--start N --end M]`, `docx <f>`,"
       " `xlsx <f> [--sheet S --rows N]`, `recalc <f.xlsx>` (LibreOffice),"
       " `ifc <f>`, `dxf <f>`, `zip <f>`."
   )

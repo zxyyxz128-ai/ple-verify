@@ -72,9 +72,9 @@ MIN_STEP_SEC = 120
 PLANNER_PROMPT = """You plan a long-horizon engineering task that another engineer will execute in a Linux container with no internet access.
 Inspect the task files with your read-only tools (bash starts in {workdir}). Do NOT create or modify any file.
 Then write a crisp, structured plan covering:
-1. Complete file & revision inventory: list EVERY project file in the workspace; explicitly flag which documents, addenda, agency/AHJ letters, field scans, or surveys supersede older/preliminary drafts.
+1. Complete file & revision inventory: run `python3 /tmp/ple_tools.py batch_peek <project_dir>` FIRST to see EVERY project file (addenda, agency/AHJ letters, wage/cost mods, soil/groundwater reports, environmental/tree surveys, field scans, catalogues, templates) in one call. Explicitly flag which revisions supersede older drafts.
 2. Exact deliverables: every required filename, path, format, sheet/tab name, DXF/IFC layer, PDF section, or zip layout.
-3. Governing parameters & hard-constraint checklist: extract EVERY binding constraint across ALL active source documents (aim for BOTH high recall and high precision — do not stop after a partial sample), plus the unit system and governing code/spec clauses.
+3. Atomic governing-constraint & modifier checklist: map EVERY distinct binding constraint and cost/design modifier from EVERY active file (one atomic constraint per row — typically 25–50+ in multi-file packages!). Missing constraints cause `register forfeit`, wiping out credit even for passing calculations. Aim for BOTH high recall AND high precision (only real verified requirements, never guesses).
 4. Single-source-of-truth workflow & verification commands: define how one Python model/JSON state will generate ALL deliverables consistently, and exact checks to recompute numbers, totals/costs, and hard constraints.
 
 Domain reminders:
@@ -83,11 +83,11 @@ Domain reminders:
 WORKER_PROMPT = """You are an expert licensed-level engineer working in a Linux container with no internet access.
 Your tools act inside the container; bash starts in {workdir}.
 Rules:
-- Exhaustive reading: list ALL files in the project folder first. Read every active document, addendum, agency/AHJ letter, survey/scan, schedule, and catalogue — never rely on a preliminary/superseded revision when a newer revision or field measurement overrides it.
+- Exhaustive reading (ZERO skipped files): run `python3 /tmp/ple_tools.py batch_peek <project_dir>` on turn 1–2, then read EVERY active document, addendum, wage/cost modifier, soil/groundwater log, environmental/tree survey, AHJ/agency letter, scan, schedule, and catalogue in full — never skip appendices or small PDFs/CSVs! Never rely on a preliminary/superseded revision when a newer revision or field measurement overrides it.
 - Single source of truth: build a Python solver that saves ALL verified inputs, geometry, governing parameters, quantities, unit costs, and calculated results into ONE state file (e.g. `design_state.json`). Generate ALL deliverables (`.xlsx`, `.dxf`, `.ifc`, `.pdf`, `.md`, CSV/register) directly from that single state so every file agrees identically.
 - Edit scripts in place using small targeted patches (never rewrite a 400+ line script from scratch as `analysis2.py` / `analysis3.py`) to save turns and output tokens.
 - Checkpoint deliverables early: write a complete, real v1 of every required deliverable to its EXACT required path before ~45% of your turn budget is spent, then refine accuracy and re-save in place. A finished package in the wrong place or unfinished in `/tmp` scores 0.0.
-- High-recall constraint tracking: when a task asks for a constraint register or compliance matrix, scan EVERY active source document systematically and record each binding constraint with exact document citation, clause, and numeric limit — avoid missing requirements AND avoid citing superseded documents.
+- Atomic high-recall constraint register (prevents `register forfeit`!): in many engineering graders, failing to register a constraint FORFEITS credit even if your design actually satisfies it! Populate the register systematically document-by-document with ONE atomic constraint per row (exact document ID, section/clause, numeric limit/modifier + unit, governing status). Aim for complete coverage of ALL active docs (often 25–50+ rows) while keeping precision high (zero fabricated or superseded rows).
 - Compute everything with Python, never mentally. Double-check units at every conversion boundary, sum all cost/quantity line items completely (do not drop connections, accessories, or tie-downs), and assert every hard constraint explicitly.
 - For spreadsheets (.xlsx) with formulas, recalculate cached values (e.g. LibreOffice --headless --convert-to xlsx if installed) and confirm zero error cells.
 - If a deliverable is a Python script (e.g. solution.py), execute it end-to-end inside the container and verify exit code 0 and generated outputs.

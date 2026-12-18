@@ -409,6 +409,7 @@ def test_container_tools_cli_works() -> None:
     ifc.write_text("ISO-10303-21;\n#1=IFCPROJECT('1');\n#2=IFCWALL('2');\nEND-ISO-10303-21;\n", encoding="utf-8")
     for args in (
         ["inventory", tmp],
+        ["batch_peek", tmp],
         ["zip", str(zp)],
         ["docx", str(doc)],
         ["ifc", str(ifc)],
@@ -448,6 +449,31 @@ def test_milestone_nudge_and_nonempty_fallback() -> None:
   asyncio.run(_run())
 
 
+def test_preflight_flags_sparse_constraint_register() -> None:
+  with tempfile.TemporaryDirectory() as tmp:
+    fs_root = pathlib.Path(tmp) / "filesystem"
+    proj = fs_root / "task" / "project"
+    out = fs_root / "task" / "output"
+    proj.mkdir(parents=True)
+    out.mkdir(parents=True)
+    for i in range(8):
+      (proj / f"DOC-2026-{i:02d}_Spec_Clause.txt").write_text(
+          f"Requirement {i}: limit is {i+10}", encoding="utf-8"
+      )
+    reg = out / "constraint_register.csv"
+    reg.write_text(
+        "id,source,limit\nR1,DOC-2026-00,10\nR2,DOC-2026-01,11\nR3,DOC-2026-02,12\n",
+        encoding="utf-8",
+    )
+    cmd = domain_checks.build_preflight_command([str(fs_root)], [str(out)])
+    script = cmd.split("\n", 1)[1].rsplit("__PLE_AUDIT__", 1)[0]
+    script = script.replace('("/filesystem", "/app")', f'({json.dumps(str(fs_root))},)')
+    proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True)
+    report = domain_checks.parse_preflight_output(proc.stdout)
+    crit = "\n".join(report["critical"])
+    assert "LOW_REGISTER_COVERAGE" in crit, report
+
+
 def test_submission_yaml_validates_with_ple_kit() -> None:
   ple_root = ROOT.parent / "ple"
   if not ple_root.exists():
@@ -470,6 +496,7 @@ if __name__ == "__main__":
       test_container_tools_cli_works,
       test_preflight_script_runs_and_catches_bugs,
       test_preflight_catches_wrong_path_and_empty_output_dir,
+      test_preflight_flags_sparse_constraint_register,
       test_discipline_checklist,
       test_compaction_preserves_recent_and_thinking,
       test_empty_verifier_does_not_silently_pass,

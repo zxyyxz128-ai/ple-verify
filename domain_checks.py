@@ -257,14 +257,14 @@ for root in ROOTS:
       cand = os.path.join(dirpath, "output")
       if cand not in task_output_dirs:
         task_output_dirs.append(cand)
-    if depth > 3:
+    if depth > 5:
       dirs[:] = []
       continue
     for fn in sorted(files):
       total += 1
       ext = os.path.splitext(fn)[1].lower() or "(noext)"
       ext_counts[ext] = ext_counts.get(ext, 0) + 1
-      if len(entries) < 25:
+      if len(entries) < 80:
         rel = os.path.relpath(os.path.join(dirpath, fn), root)
         try:
           sz = os.path.getsize(os.path.join(dirpath, fn))
@@ -570,8 +570,93 @@ def inspect_file(path, label=None):
   else:
     summary.append(f"{{label}}: exists ({{size}} B)")
 
+def audit_register_coverage():
+  # Detect sparse constraint/compliance registers vs total active project docs.
+  # Missing constraint rows trigger `register forfeit`, wiping out passed checks.
+  doc_exts = {{".pdf", ".docx", ".doc", ".xlsx", ".csv", ".txt", ".md"}}
+  skip = {{".git", "__pycache__", "node_modules", ".venv", ".helpers_cache", "output", "templates"}}
+  project_docs = []
+  for base_root in ("/filesystem", "/app"):
+    if not os.path.isdir(base_root):
+      continue
+    for r, dirs, files in os.walk(base_root):
+      dirs[:] = [d for d in sorted(dirs) if d not in skip]
+      if r[len(base_root):].count(os.sep) > 5:
+        dirs[:] = []
+        continue
+      for fn in sorted(files):
+        ext = os.path.splitext(fn)[1].lower()
+        low_r = r.lower()
+        if ext in doc_exts and fn.lower() not in ("task.md", "readme.txt", "readme.md", "sha256sums"):
+          if "project" in low_r or "library" in low_r or "input" in low_r or "data" in low_r or "docs" in low_r:
+            project_docs.append(fn)
+  unique_docs = sorted(set(project_docs))
+  # Locate any constraint/compliance register files (loose or inside checked zips)
+  reg_hits = []
+  for path_list in basename_index.values():
+    for fp in path_list:
+      bn = os.path.basename(fp).lower()
+      ext = os.path.splitext(bn)[1].lower()
+      if ext == ".zip" and "submission" in bn:
+        try:
+          with zipfile.ZipFile(fp) as zf:
+            for nm in zf.namelist():
+              mbn = os.path.basename(nm).lower()
+              if any(k in mbn for k in ("register", "constraint", "compliance")) and mbn.endswith((".xlsx", ".csv")):
+                reg_hits.append((f"{{fp}}::{{nm}}", os.path.splitext(mbn)[1], zf.read(nm)))
+        except Exception:
+          pass
+      elif any(k in bn for k in ("register", "constraint", "compliance")) and ext in (".xlsx", ".csv") and ("output" in fp.lower() or "submission" in fp.lower()):
+        try:
+          with open(fp, "rb") as fh:
+            reg_hits.append((fp, ext, fh.read()))
+        except Exception:
+          pass
+  if not reg_hits:
+    return
+  best_label, best_ext, best_data = reg_hits[0]
+  row_count = 0
+  text_blob = ""
+  try:
+    if best_ext == ".csv":
+      txt = best_data.decode("utf-8", "replace")
+      lines = [ln for ln in txt.splitlines() if ln.strip()]
+      row_count = max(0, len(lines) - 1)
+      text_blob = txt.lower()
+    elif best_ext == ".xlsx":
+      import openpyxl
+      wb = openpyxl.load_workbook(io.BytesIO(best_data), data_only=True, read_only=True)
+      ws = wb["Register"] if "Register" in wb.sheetnames else wb[wb.sheetnames[0]]
+      rows = [r for r in ws.iter_rows(values_only=True) if r and any(x is not None and str(x).strip() != "" for x in r)]
+      row_count = max(0, len(rows) - 1)
+      text_blob = " ".join(str(x) for r in rows for x in r if x is not None).lower()
+      wb.close()
+  except Exception as exc:
+    warnings.append(f"register coverage check skipped for {{best_label}}: {{exc}}")
+    return
+  stems = [(fn, re.sub(r"[^a-z0-9]+", "", os.path.splitext(fn)[0].lower())[:14]) for fn in unique_docs]
+  norm_blob = re.sub(r"[^a-z0-9]+", "", text_blob)
+  uncited = [fn for fn, st in stems if len(st) >= 6 and st not in norm_blob]
+  summary.append(
+      f"{{best_label}}: REGISTER rows={{row_count}}, project_docs={{len(unique_docs)}}, uncited_docs={{len(uncited)}}"
+  )
+  if len(unique_docs) >= 6 and row_count < 20:
+    critical.append(
+        f"LOW_REGISTER_COVERAGE: {{best_label}} has only {{row_count}} constraint row(s) "
+        f"across {{len(unique_docs)}} project documents! Sparse registers trigger register-forfeit penalties "
+        f"that zero out passing checks. Read uncited active docs and register EVERY real atomic constraint "
+        f"(never invent fake rows). Sample uncited: {{uncited[:15]}}"
+    )
+  elif len(unique_docs) >= 6 and len(uncited) > len(unique_docs) // 2:
+    warnings.append(
+        f"MANY_UNCITED_DOCS: {{len(uncited)}}/{{len(unique_docs)}} project docs do not appear in {{best_label}}. "
+        f"Verify none carry active constraints/modifiers. Sample: {{uncited[:15]}}"
+    )
+
+
 index_roots()
 check_expected_placement()
+audit_register_coverage()
 deliverable_exts = {{".zip", ".ifc", ".dxf", ".xlsx", ".docx", ".pdf", ".json", ".csv", ".tsv", ".py", ".md"}}
 strict_hint_dirs = {{"/app/output", "/app/files"}}
 for hint in HINTS:
