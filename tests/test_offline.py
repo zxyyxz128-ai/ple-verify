@@ -529,6 +529,7 @@ def test_preflight_catches_ifc_step_bugs_without_ifcopenshell() -> None:
         "#1100=IFCCARTESIANPOINTLIST2D((((0,0),(10,0),(10,10),(0,10))));\n"
         "#4100=IFCEXTRUDEDAREASOLID(#3100,#9,#7,-5.0);\n"
         "#5100=IFCSHAPEREPRESENTATION(#10,'Body','SweptSolid',());\n"
+        "#280=IFCPROPERTYSINGLEVALUE('json',$,IFCTEXT('{\"\"k\"\": 1}'));\n"
         "ENDSEC;\n"
         "END-ISO-10303-21;\n",
         encoding="utf-8",
@@ -543,6 +544,7 @@ def test_preflight_catches_ifc_step_bugs_without_ifcopenshell() -> None:
     assert "IFC_BAD_EXTRUDED_SOLID" in crit, report
     assert "IFC_BAD_SHAPE_REP" in crit, report
     assert "IFC_DANGLING_REF" in crit, report
+    assert "IFC_BAD_EMBEDDED_JSON" in crit, report
 
 
 def test_submission_yaml_validates_with_ple_kit() -> None:

@@ -484,6 +484,22 @@ def inspect_bytes(label, ext, data):
       critical.append(f"IFC_BAD_SHAPE_REP: {{label}}: {{bad_shapes[:8]}}")
     if dangling_refs:
       critical.append(f"IFC_DANGLING_REF: {{label}} has {{len(dangling_refs)}} missing #ref(s): {{dangling_refs[:10]}}")
+    # Validate JSON payloads embedded inside STEP IFCTEXT('...') / IFCLABEL('...')
+    bad_emb_json = []
+    for m_json in re.finditer(r"IFC(?:TEXT|LABEL)\\('((?:''|[^'])*)'\\)", txt, re.I):
+      val = m_json.group(1).replace("''", "'").strip()
+      if val.startswith(("{{", "[")):
+        try:
+          obj = json.loads(val)
+          check_json_obj(f"{{label}}[IFCTEXT]", obj)
+        except Exception as jexc:
+          bad_emb_json.append(f"{{str(jexc)[:90]}} (snippet: {{val[:80]!r}})")
+    if bad_emb_json:
+      critical.append(
+          f"IFC_BAD_EMBEDDED_JSON: {{label}} has {{len(bad_emb_json)}} invalid JSON string(s) inside "
+          f"IFCTEXT/IFCLABEL (do NOT double double-quotes \"\" in STEP strings; only escape ' as ''!): "
+          f"{{bad_emb_json[:5]}}"
+      )
     geom_hits = len(re.findall(r"IFC(?:WALL|SLAB|BEAM|COLUMN|PIPE|CABLE|DUCT|FLOW|SITE|BUILDING|SPACE|FIXTURE)", txt, re.I))
     summary.append(f"{{label}}: IFC syntax checked ({{len(data)}} B, ~{{len(ids)}} entities, dup={{dup_ids}}, geom={{geom_hits}})")
     if geom_hits == 0:
