@@ -87,7 +87,13 @@ def cmd_batch_peek(root, chars=450):
       if ext in doc_exts:
         files.append(os.path.join(r, fn))
   print(f"BATCH_PEEK {root}: {len(files)} readable doc(s)")
-  for fp in files[:80]:
+  # Auto-scale preview width so ALL docs fit inside the harness's 20k-char tool
+  # output clip limit instead of silently truncating files in the middle.
+  per_file_budget = max(90, 15500 // max(1, min(len(files), 120)) - 65)
+  eff_chars = min(chars, per_file_budget)
+  if eff_chars < chars:
+    print(f"(auto-scaled snippet to {eff_chars} chars/doc so zero files get truncated)")
+  for fp in files[:120]:
     rel = os.path.relpath(fp, root)
     ext = os.path.splitext(fp)[1].lower()
     sz = os.path.getsize(fp) if os.path.exists(fp) else -1
@@ -95,7 +101,7 @@ def cmd_batch_peek(root, chars=450):
     try:
       if ext in {".md", ".txt", ".csv", ".tsv", ".json", ".xml"}:
         with open(fp, "r", encoding="utf-8", errors="replace") as fh:
-          snippet = fh.read(chars * 2)
+          snippet = fh.read(eff_chars * 2)
       elif ext == ".docx":
         with zipfile.ZipFile(fp) as zf:
           raw = zf.read("word/document.xml").decode("utf-8", "replace")
@@ -107,7 +113,7 @@ def cmd_batch_peek(root, chars=450):
         for sn in wb.sheetnames[:3]:
           row1 = next(wb[sn].iter_rows(values_only=True), None)
           if row1:
-            parts.append(f"{sn}:{list(row1)[:8]}")
+            parts.append(f"{sn}:{list(row1)[:6]}")
         wb.close()
         snippet = " | ".join(parts)
       elif ext == ".pdf":
@@ -124,10 +130,10 @@ def cmd_batch_peek(root, chars=450):
           d.close()
     except Exception as exc:
       snippet = f"[preview error: {exc}]"
-    snippet = re.sub(r"\s+", " ", snippet).strip()[:chars]
+    snippet = re.sub(r"\s+", " ", snippet).strip()[:eff_chars]
     print(f"- {rel} ({sz} B): {snippet}")
-  if len(files) > 80:
-    print(f"... ({len(files) - 80} more docs omitted)")
+  if len(files) > 120:
+    print(f"... ({len(files) - 120} more docs omitted)")
   return 0
 
 

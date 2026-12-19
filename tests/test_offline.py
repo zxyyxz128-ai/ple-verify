@@ -474,6 +474,20 @@ def test_preflight_flags_sparse_constraint_register() -> None:
     assert "LOW_REGISTER_COVERAGE" in crit, report
 
 
+def test_batch_peek_auto_scales_for_many_docs() -> None:
+  with tempfile.TemporaryDirectory() as tmp:
+    tp = pathlib.Path(tmp) / "ple_tools.py"
+    tp.write_text(container_tools.HELPER_SCRIPT, encoding="utf-8")
+    docs_dir = pathlib.Path(tmp) / "docs"
+    docs_dir.mkdir()
+    for i in range(65):
+      (docs_dir / f"DOC-{i:02d}_Spec.txt").write_text(f"Document {i} rule: " + ("X" * 800), encoding="utf-8")
+    p = subprocess.run([sys.executable, str(tp), "batch_peek", str(docs_dir)], capture_output=True, text=True, check=True)
+    assert len(p.stdout) < 20_000, f"batch_peek output too large: {len(p.stdout)}"
+    assert "DOC-00_Spec.txt" in p.stdout and "DOC-64_Spec.txt" in p.stdout, "missing docs after auto-scale"
+    assert "auto-scaled snippet" in p.stdout
+
+
 def test_submission_yaml_validates_with_ple_kit() -> None:
   ple_root = ROOT.parent / "ple"
   if not ple_root.exists():
@@ -494,6 +508,7 @@ if __name__ == "__main__":
   tests = [
       test_env_probe_script_runs_and_reports_json,
       test_container_tools_cli_works,
+      test_batch_peek_auto_scales_for_many_docs,
       test_preflight_script_runs_and_catches_bugs,
       test_preflight_catches_wrong_path_and_empty_output_dir,
       test_preflight_flags_sparse_constraint_register,

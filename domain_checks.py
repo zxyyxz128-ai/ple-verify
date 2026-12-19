@@ -308,7 +308,7 @@ def build_preflight_command(
   """
   hints_literal = json.dumps(path_hints)
   expected_literal = json.dumps(expected_paths or [])
-  script = f"""import io, json, math, os, re, zipfile
+  script = f"""import io, json, math, os, re, shutil, zipfile
 
 HINTS = {hints_literal}
 EXPECTED = {expected_literal}
@@ -316,6 +316,7 @@ ERR_TOKENS = ("#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!")
 PLACEHOLDER_RE = re.compile(r"\\b(?:TODO|TBD|FIXME|LOREM IPSUM)\\b|\\[INSERT[^\\]]*\\]", re.I)
 MAX_FILES = 150
 MAX_TEXT_BYTES = 2_000_000
+HAS_LIBREOFFICE = bool(shutil.which("libreoffice") or shutil.which("soffice"))
 
 critical = []
 warnings = []
@@ -479,7 +480,15 @@ def inspect_bytes(label, ext, data):
       if err_cells:
         critical.append(f"{{label}}: {{err_cells}} Excel formula error cell(s)")
       if blank_formula_cells:
-        warnings.append(f"{{label}}: {{blank_formula_cells}} formula cell(s) have no cached value (recalculate via LibreOffice)")
+        msg = (
+            f"UNCACHED_EXCEL_FORMULAS: {{label}} has {{blank_formula_cells}} formula cell(s) "
+            f"with no cached value (openpyxl data_only=True reads None!). "
+            f"Run `python3 /tmp/ple_tools.py recalc <path.xlsx>` and repack any zip!"
+        )
+        if HAS_LIBREOFFICE:
+          critical.append(msg)
+        else:
+          warnings.append(msg)
       summary.append(f"{{label}}: XLSX checked ({{len(data)}} B, errs={{err_cells}}, uncached_formulas={{blank_formula_cells}})")
     except ImportError:
       with zipfile.ZipFile(io.BytesIO(data)) as zf:
@@ -571,7 +580,7 @@ def inspect_file(path, label=None):
     summary.append(f"{{label}}: exists ({{size}} B)")
 
 def audit_register_coverage():
-  # Detect sparse constraint/compliance registers vs total active project docs.
+  # Detect sparse constraint/compliance registers vs ALL active source docs.
   # Missing constraint rows trigger `register forfeit`, wiping out passed checks.
   doc_exts = {{".pdf", ".docx", ".doc", ".xlsx", ".csv", ".txt", ".md"}}
   skip = {{".git", "__pycache__", "node_modules", ".venv", ".helpers_cache", "output", "templates"}}
@@ -586,71 +595,104 @@ def audit_register_coverage():
         continue
       for fn in sorted(files):
         ext = os.path.splitext(fn)[1].lower()
-        low_r = r.lower()
-        if ext in doc_exts and fn.lower() not in ("task.md", "readme.txt", "readme.md", "sha256sums"):
-          if "project" in low_r or "library" in low_r or "input" in low_r or "data" in low_r or "docs" in low_r:
+        low_fn = fn.lower()
+        if ext in doc_exts and low_fn not in ("task.md", "instructions.md", "prompt.md", "readme.txt", "readme.md", "sha256sums"):
+          # Skip files sitting directly in output/submission or scratch helper scripts
+          if "output" not in r.lower() and "submission" not in r.lower():
             project_docs.append(fn)
   unique_docs = sorted(set(project_docs))
-  # Locate any constraint/compliance register files (loose or inside checked zips)
-  reg_hits = []
+
+  # Locate constraint/compliance registers: standalone files OR sheets inside .xlsx deliverables
+  reg_candidates = []
+  def scan_xlsx_for_reg(label, data):
+    try:
+      import openpyxl
+      wb = openpyxl.load_workbook(io.BytesIO(data), data_only=True, read_only=True)
+      for sn in wb.sheetnames:
+        sl = sn.lower()
+        if any(k in sl for k in ("register", "constraint", "compliance", "requirement")):
+          ws = wb[sn]
+          rows = [r for r in ws.iter_rows(values_only=True) if r and any(x is not None and str(x).strip() != "" for x in r)]
+          rc = max(0, len(rows) - 1)
+          blob = " ".join(str(x) for r in rows for x in r if x is not None).lower()
+          reg_candidates.append((f"{{label}}[{{sn}}]", rc, blob))
+      wb.close()
+    except Exception:
+      pass
+
   for path_list in basename_index.values():
     for fp in path_list:
-      bn = os.path.basename(fp).lower()
+      low_fp = fp.lower()
+      bn = os.path.basename(low_fp)
       ext = os.path.splitext(bn)[1].lower()
+      if "output" not in low_fp and "submission" not in low_fp:
+        continue
       if ext == ".zip" and "submission" in bn:
         try:
           with zipfile.ZipFile(fp) as zf:
             for nm in zf.namelist():
               mbn = os.path.basename(nm).lower()
-              if any(k in mbn for k in ("register", "constraint", "compliance")) and mbn.endswith((".xlsx", ".csv")):
-                reg_hits.append((f"{{fp}}::{{nm}}", os.path.splitext(mbn)[1], zf.read(nm)))
+              if mbn.endswith(".csv") and any(k in mbn for k in ("register", "constraint", "compliance")):
+                txt = zf.read(nm).decode("utf-8", "replace")
+                lines = [ln for ln in txt.splitlines() if ln.strip()]
+                reg_candidates.append((f"{{fp}}::{{nm}}", max(0, len(lines) - 1), txt.lower()))
+              elif mbn.endswith(".xlsx"):
+                scan_xlsx_for_reg(f"{{fp}}::{{nm}}", zf.read(nm))
         except Exception:
           pass
-      elif any(k in bn for k in ("register", "constraint", "compliance")) and ext in (".xlsx", ".csv") and ("output" in fp.lower() or "submission" in fp.lower()):
+      elif ext == ".csv" and any(k in bn for k in ("register", "constraint", "compliance")):
         try:
-          with open(fp, "rb") as fh:
-            reg_hits.append((fp, ext, fh.read()))
+          txt = open(fp, "r", encoding="utf-8", errors="replace").read()
+          lines = [ln for ln in txt.splitlines() if ln.strip()]
+          reg_candidates.append((fp, max(0, len(lines) - 1), txt.lower()))
         except Exception:
           pass
-  if not reg_hits:
+      elif ext == ".xlsx":
+        try:
+          scan_xlsx_for_reg(fp, open(fp, "rb").read())
+        except Exception:
+          pass
+
+  if not reg_candidates:
     return
-  best_label, best_ext, best_data = reg_hits[0]
-  row_count = 0
-  text_blob = ""
-  try:
-    if best_ext == ".csv":
-      txt = best_data.decode("utf-8", "replace")
-      lines = [ln for ln in txt.splitlines() if ln.strip()]
-      row_count = max(0, len(lines) - 1)
-      text_blob = txt.lower()
-    elif best_ext == ".xlsx":
-      import openpyxl
-      wb = openpyxl.load_workbook(io.BytesIO(best_data), data_only=True, read_only=True)
-      ws = wb["Register"] if "Register" in wb.sheetnames else wb[wb.sheetnames[0]]
-      rows = [r for r in ws.iter_rows(values_only=True) if r and any(x is not None and str(x).strip() != "" for x in r)]
-      row_count = max(0, len(rows) - 1)
-      text_blob = " ".join(str(x) for r in rows for x in r if x is not None).lower()
-      wb.close()
-  except Exception as exc:
-    warnings.append(f"register coverage check skipped for {{best_label}}: {{exc}}")
-    return
-  stems = [(fn, re.sub(r"[^a-z0-9]+", "", os.path.splitext(fn)[0].lower())[:14]) for fn in unique_docs]
+  # Prefer the richest matching register sheet/file
+  best_label, row_count, text_blob = max(reg_candidates, key=lambda x: x[1])
   norm_blob = re.sub(r"[^a-z0-9]+", "", text_blob)
-  uncited = [fn for fn, st in stems if len(st) >= 6 and st not in norm_blob]
+  id_re = re.compile(r"^([A-Za-z]{{2,6}}[-_][A-Za-z0-9]{{1,6}}(?:[-_]\\d{{2,4}})?)", re.I)
+  uncited = []
+  for fn in unique_docs:
+    stem = os.path.splitext(fn)[0]
+    norm_stem = re.sub(r"[^a-z0-9]+", "", stem.lower())[:14]
+    m_id = id_re.match(stem)
+    short_id = m_id.group(1).lower() if m_id else ""
+    norm_id = re.sub(r"[^a-z0-9]+", "", short_id)
+    cited = (
+        (len(norm_stem) >= 6 and norm_stem in norm_blob)
+        or (len(short_id) >= 4 and short_id in text_blob)
+        or (len(norm_id) >= 4 and norm_id in norm_blob)
+    )
+    if not cited:
+      uncited.append(fn)
   summary.append(
       f"{{best_label}}: REGISTER rows={{row_count}}, project_docs={{len(unique_docs)}}, uncited_docs={{len(uncited)}}"
   )
   if len(unique_docs) >= 6 and row_count < 20:
     critical.append(
         f"LOW_REGISTER_COVERAGE: {{best_label}} has only {{row_count}} constraint row(s) "
-        f"across {{len(unique_docs)}} project documents! Sparse registers trigger register-forfeit penalties "
-        f"that zero out passing checks. Read uncited active docs and register EVERY real atomic constraint "
-        f"(never invent fake rows). Sample uncited: {{uncited[:15]}}"
+        f"across {{len(unique_docs)}} project documents! Sparse registers trigger register-forfeit penalties. "
+        f"Read uncited active docs and register EVERY real atomic constraint (never invent fake rows). "
+        f"Uncited sample: {{uncited[:15]}}"
     )
-  elif len(unique_docs) >= 6 and len(uncited) > len(unique_docs) // 2:
+  elif len(unique_docs) >= 6 and len(uncited) > (len(unique_docs) * 3) // 5:
+    critical.append(
+        f"UNCITED_ACTIVE_DOCS: {{len(uncited)}}/{{len(unique_docs)}} project docs are NOT cited in {{best_label}}! "
+        f"Check every uncited file for active limits, vendor/equipment specs, soil/water/wage/survey modifiers, "
+        f"or code clauses before finalizing (only add real verified constraints). Sample: {{uncited[:15]}}"
+    )
+  elif len(unique_docs) >= 6 and len(uncited) > len(unique_docs) // 3:
     warnings.append(
-        f"MANY_UNCITED_DOCS: {{len(uncited)}}/{{len(unique_docs)}} project docs do not appear in {{best_label}}. "
-        f"Verify none carry active constraints/modifiers. Sample: {{uncited[:15]}}"
+        f"SOME_UNCITED_DOCS: {{len(uncited)}}/{{len(unique_docs)}} project docs not cited in {{best_label}}. "
+        f"Sample: {{uncited[:15]}}"
     )
 
 
