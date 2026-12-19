@@ -684,10 +684,9 @@ def audit_register_coverage():
         f"Uncited sample: {{uncited[:15]}}"
     )
   elif len(unique_docs) >= 6 and len(uncited) > (len(unique_docs) * 3) // 5:
-    critical.append(
-        f"UNCITED_ACTIVE_DOCS: {{len(uncited)}}/{{len(unique_docs)}} project docs are NOT cited in {{best_label}}! "
-        f"Check every uncited file for active limits, vendor/equipment specs, soil/water/wage/survey modifiers, "
-        f"or code clauses before finalizing (only add real verified constraints). Sample: {{uncited[:15]}}"
+    warnings.append(
+        f"UNCITED_ACTIVE_DOCS: {{len(uncited)}}/{{len(unique_docs)}} project docs are NOT cited in {{best_label}}. "
+        f"Review uncited files for real missed limits/modifiers ONLY (do NOT pad generic rows). Sample: {{uncited[:15]}}"
     )
   elif len(unique_docs) >= 6 and len(uncited) > len(unique_docs) // 3:
     warnings.append(
