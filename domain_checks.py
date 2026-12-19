@@ -440,6 +440,53 @@ def inspect_bytes(label, ext, data):
     summary.append(f"{{label}}: IFC syntax checked ({{len(data)}} B, ~{{len(ids)}} entities, dup={{dup_ids}}, geom={{geom_hits}})")
     if geom_hits == 0:
       warnings.append(f"{{label}}: no common building/MEP entities detected in IFC preview")
+    # Deep geometry check: catch un-tessellatable Body shapes (EXTRACTION_FAILED=0.0)
+    try:
+      import ifcopenshell, ifcopenshell.geom, tempfile
+      with tempfile.NamedTemporaryFile(suffix=".ifc", delete=False) as tf:
+        tf.write(data)
+        tmp_ifc = tf.name
+      try:
+        model = ifcopenshell.open(tmp_ifc)
+        settings = ifcopenshell.geom.settings()
+        bad_bodies = []
+        body_checked = 0
+        for prod in model.by_type("IfcProduct"):
+          rep = getattr(prod, "Representation", None)
+          if not rep:
+            continue
+          has_body = any(
+              getattr(r, "RepresentationIdentifier", "") == "Body"
+              for r in (getattr(rep, "Representations", None) or [])
+          )
+          if not has_body:
+            continue
+          body_checked += 1
+          if body_checked > 400:
+            break
+          try:
+            sh = ifcopenshell.geom.create_shape(settings, prod)
+            if not sh or not getattr(sh.geometry, "verts", None):
+              bad_bodies.append(f"{{prod.is_a()}}({{getattr(prod, 'Name', prod.GlobalId)}}): empty verts")
+          except Exception as gexc:
+            bad_bodies.append(f"{{prod.is_a()}}({{getattr(prod, 'Name', prod.GlobalId)}}): {{str(gexc)[:100]}}")
+        if bad_bodies:
+          critical.append(
+              f"IFC_NO_TESSELLATABLE_BODY: {{label}} has {{len(bad_bodies)}}/{{body_checked}} product(s) "
+              f"whose 'Body' shape fails ifcopenshell.geom.create_shape (causes EXTRACTION_FAILED=0.0!): "
+              f"{{bad_bodies[:8]}}"
+          )
+        elif body_checked > 0:
+          summary.append(f"{{label}}: IFC geom OK ({{body_checked}} Body shapes tessellated)")
+      finally:
+        try:
+          os.unlink(tmp_ifc)
+        except OSError:
+          pass
+    except ImportError:
+      pass
+    except Exception as exc:
+      critical.append(f"IFC_OPEN_ERROR: {{label}} failed ifcopenshell.open ({{str(exc)[:140]}})")
   elif ext == ".dxf":
     txt = data[:MAX_TEXT_BYTES].decode("utf-8", "replace")
     tail = data[-512:].decode("utf-8", "replace")

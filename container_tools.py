@@ -303,6 +303,32 @@ def cmd_ifc(path):
       ents = m.by_type(key)
       if ents:
         print(f"  [{key}]: {[getattr(e, 'Name', str(e)) for e in ents[:12]]}")
+    try:
+      import ifcopenshell.geom
+      settings = ifcopenshell.geom.settings()
+      ok_n = 0
+      bad_list = []
+      for prod in m.by_type("IfcProduct"):
+        rep = getattr(prod, "Representation", None)
+        if not rep:
+          continue
+        if not any(getattr(r, "RepresentationIdentifier", "") == "Body" for r in (getattr(rep, "Representations", None) or [])):
+          continue
+        if ok_n + len(bad_list) >= 300:
+          break
+        try:
+          sh = ifcopenshell.geom.create_shape(settings, prod)
+          if sh and getattr(sh.geometry, "verts", None):
+            ok_n += 1
+          else:
+            bad_list.append(f"{prod.is_a()}({getattr(prod, 'Name', prod.GlobalId)}): empty verts")
+        except Exception as gexc:
+          bad_list.append(f"{prod.is_a()}({getattr(prod, 'Name', prod.GlobalId)}): {str(gexc)[:80]}")
+      print(f"  [geom Body check]: ok={ok_n}, failed={len(bad_list)}")
+      for b in bad_list[:10]:
+        print(f"    BAD BODY: {b}")
+    except ImportError:
+      pass
     return 0
   except ImportError:
     with open(path, "r", encoding="utf-8", errors="replace") as fh:
