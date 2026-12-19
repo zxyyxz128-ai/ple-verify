@@ -87,7 +87,8 @@ Rules:
 - Single source of truth: build a Python solver that saves ALL verified inputs, geometry, governing parameters, quantities, unit costs, and calculated results into ONE state file (e.g. `design_state.json`). Generate ALL deliverables (`.xlsx`, `.dxf`, `.ifc`, `.pdf`, `.md`, CSV/register) directly from that single state so every file agrees identically.
 - Edit scripts in place using small targeted patches (never rewrite a 400+ line script from scratch as `analysis2.py` / `analysis3.py`) to save turns and output tokens.
 - Checkpoint deliverables early: write a complete, real v1 of every required deliverable to its EXACT required path before ~45% of your turn budget is spent, then refine accuracy and re-save in place. A finished package in the wrong place or unfinished in `/tmp` scores 0.0.
-- Atomic high-recall constraint register (prevents `register forfeit`!): in many engineering graders, failing to register a constraint FORFEITS credit even if your design actually satisfies it! Populate the register systematically document-by-document with ONE atomic constraint per row (exact document ID, section/clause, numeric limit/modifier + unit, governing status). Aim for complete coverage of ALL active docs (often 25–50+ rows) while keeping precision high (zero fabricated or superseded rows).
+- Atomic high-recall constraint register (prevents `register forfeit`!): in many engineering graders, failing to register a constraint FORFEITS credit even if your design actually satisfies it! Populate the register systematically document-by-document with ONE atomic constraint per row (exact document ID, section/clause, numeric limit/modifier + unit, governing status). Aim for complete coverage of ALL active docs (often 25–50+ rows) while keeping precision high (zero fabricated rows, and NEVER cite superseded/withdrawn/older-year drafts as governing).
+- Geometry, grid & catalogue assertions: whenever dividing a roof, floor, or site into zones/bays, assert in Python that uncovered area/cells == 0, overlaps == 0, every boundary snaps to exact structural/framing grid lines, and piece/zone counts stay within limits. Every code/material/equipment/system label (e.g. deck, SFRS, pipe, cable, fixture) must match the EXACT spelling from the active source catalogue/template — never invent aliases.
 - Compute everything with Python, never mentally. Double-check units at every conversion boundary, sum all cost/quantity line items completely (do not drop connections, accessories, or tie-downs), and assert every hard constraint explicitly.
 - For spreadsheets (.xlsx) with formulas, recalculate cached values (e.g. LibreOffice --headless --convert-to xlsx if installed) and confirm zero error cells.
 - If a deliverable is a Python script (e.g. solution.py), execute it end-to-end inside the container and verify exit code 0 and generated outputs.
@@ -106,7 +107,7 @@ Mandatory audit checks (execute in Python and print exact results):
 2. Summary-vs-actual audit: print actual row counts, total cost sums (verifying every line item & unit price against source catalogues), governing capacities, and max demands directly from the saved files; flag ANY discrepancy vs the summary or task caps.
 3. Cross-artifact agreement audit: compare key quantities, reactions/demands, geometry/elevations, and governing parameters across ALL deliverables (e.g. Excel ↔ PDF ↔ DXF/IFC ↔ Markdown ↔ register); flag any mismatch.
 4. Exhaustive document & revision audit: list all project files and verify that NO active revision, addendum, agency letter, or field scan was ignored, superseded docs are not cited as governing, and constraint registers cover all major governing requirements (not just a partial sample).
-5. Independent physics/math/code check: recompute the critical governing values from raw inputs and check every hard constraint explicitly.
+5. Independent physics/math/geometry/enum check: recompute the critical governing values from raw inputs; verify 100% spatial/zone coverage (zero uncovered cells, zero overlaps, exact grid-line alignment, count caps), exact catalogue/template enum spelling matches, as-built pier/device/opening counts, and every hard constraint explicitly.
 
 If EVERY single check above passes AND there are zero unaddressed critical issues, reply with the single word PASS and nothing else.
 Otherwise reply with a numbered list of concrete, actionable gaps citing exact file paths, printed actual values, and expected values.
@@ -134,6 +135,8 @@ class Config:
   max_fix_rounds: int
   max_turns: int
   use_streaming: bool
+  call_timeout_sec: int
+  sdk_max_retries: int
   wrap_up_sec: int
   cache_mark: bool
 
@@ -185,6 +188,8 @@ def load_config() -> Config:
       max_fix_rounds=_env_int("MAX_FIX_ROUNDS", 2, minimum=0),
       max_turns=_env_int("MAX_TURNS", 120, minimum=4),
       use_streaming=_env_bool("USE_STREAMING", False),
+      call_timeout_sec=_env_int("CALL_TIMEOUT_SEC", 900, minimum=30),
+      sdk_max_retries=_env_int("SDK_MAX_RETRIES", 2, minimum=0),
       wrap_up_sec=_env_int("WRAP_UP_SEC", DEFAULT_WRAP_UP_SEC, minimum=30),
       cache_mark="claude" in model.lower(),
   )
@@ -477,6 +482,17 @@ async def _call_model(
   return turn, text, finish, usage
 
 
+def _is_hard_quota_exhausted(err_text: str) -> bool:
+  """Detects unrecoverable per-day/billing 429 limits so we fail fast cleanly."""
+  low = err_text.lower()
+  if "perday" in low or "requests per day" in low or "daily quota" in low:
+    return True
+  m = re.search(r"retrydelay['\"]?\s*[:=]\s*['\"]?(\d+)", low)
+  if m and int(m.group(1)) > 600:
+    return True
+  return False
+
+
 async def _recover(
     session: Any,
     state: SessionState,
@@ -489,6 +505,9 @@ async def _recover(
   status = getattr(exc, "status_code", None)
   err_text = str(exc)
   low = err_text.lower()
+  if status == 429 and _is_hard_quota_exhausted(err_text):
+    await session.log(f"hard daily quota exhausted (skipping retries): {err_text[:200]}")
+    return False
   if status == 400:
     if CONTEXT_FULL.search(err_text):
       n = compact_messages(messages, force=True)
@@ -713,10 +732,12 @@ def _is_explicit_pass(verdict: str) -> bool:
   return cleaned == "PASS"
 
 
-def _make_client() -> Any:
+def _make_client(cfg: Config) -> Any:
   import openai
 
-  return openai.AsyncOpenAI(max_retries=5, timeout=1800)
+  return openai.AsyncOpenAI(
+      max_retries=cfg.sdk_max_retries, timeout=cfg.call_timeout_sec
+  )
 
 
 async def solve(
@@ -727,7 +748,7 @@ async def solve(
 ) -> str:
   """Runs the full PLE-Verify pipeline for a single task session."""
   cfg = config or load_config()
-  state = SessionState(config=cfg, client=client or _make_client())
+  state = SessionState(config=cfg, client=client or _make_client(cfg))
   await discover_mcp_tools(session, state)
 
   total = session.time_left()

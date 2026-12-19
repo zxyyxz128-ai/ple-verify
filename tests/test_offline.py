@@ -206,6 +206,8 @@ def _cfg(**overrides) -> harness.Config:
       max_fix_rounds=2,
       max_turns=20,
       use_streaming=False,
+      call_timeout_sec=180,
+      sdk_max_retries=2,
       wrap_up_sec=240,
       cache_mark=False,
   )
@@ -488,6 +490,31 @@ def test_batch_peek_auto_scales_for_many_docs() -> None:
     assert "auto-scaled snippet" in p.stdout
 
 
+def test_hard_daily_quota_fails_fast() -> None:
+  msg = (
+      "Error code: 429 - GenerateRequestsPerDayPerProjectPerModel-FreeTier "
+      "'retryDelay': '55894s'"
+  )
+  assert harness._is_hard_quota_exhausted(msg)
+  assert not harness._is_hard_quota_exhausted("Error code: 429 - rate limit per minute")
+
+  async def _run():
+    sess = FakeSession("Deliver /app/output/a.txt")
+    client = FakeClient([FakeAPIError(429, msg)])
+    raised = False
+    try:
+      await harness.solve(
+          sess,
+          client=client,
+          config=_cfg(enable_planner=False, enable_verifier=False),
+      )
+    except FakeAPIError:
+      raised = True
+    assert raised and len(client.chat.completions.calls) == 1
+
+  asyncio.run(_run())
+
+
 def test_submission_yaml_validates_with_ple_kit() -> None:
   ple_root = ROOT.parent / "ple"
   if not ple_root.exists():
@@ -517,6 +544,7 @@ if __name__ == "__main__":
       test_empty_verifier_does_not_silently_pass,
       test_reasoning_effort_fallback_and_mcp,
       test_milestone_nudge_and_nonempty_fallback,
+      test_hard_daily_quota_fails_fast,
       test_submission_yaml_validates_with_ple_kit,
   ]
   for fn in tests:
