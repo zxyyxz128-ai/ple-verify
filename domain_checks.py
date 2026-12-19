@@ -432,10 +432,58 @@ def inspect_bytes(label, ext, data):
       critical.append(f"{{label}}: missing END-ISO-10303-21; IFC footer (possibly truncated)")
     if "IFCPROJECT" not in txt.upper():
       critical.append(f"{{label}}: missing IFCPROJECT entity")
-    ids = re.findall(r"^#(\\d+)\\s*=", txt, re.M)
+    ids = re.findall(r"^\\s*#(\\d+)\\s*=", txt, re.M)
     dup_ids = len(ids) - len(set(ids))
     if dup_ids > 0:
-      critical.append(f"{{label}}: {{dup_ids}} duplicate IFC entity ID(s) detected")
+      dup_list = sorted({{i for i in ids if ids.count(i) > 1}})[:10]
+      critical.append(f"IFC_DUPLICATE_ID: {{label}} has {{dup_ids}} duplicate entity ID(s): {{dup_list}} (causes null/broken geometry!)")
+    # Pure-stdlib STEP entity/reference/geometry checks (works even without ifcopenshell)
+    ent_map = {{}}
+    bad_parens = []
+    bad_pointlists = []
+    bad_extrusions = []
+    bad_shapes = []
+    dangling_refs = []
+    for raw_ln in txt.splitlines():
+      ln = raw_ln.strip()
+      m = re.match(r"^#(\\d+)\\s*=\\s*([A-Z0-9_]+)\\((.*)\\)\\s*;$", ln)
+      if not m:
+        continue
+      eid, etype, eargs = m.group(1), m.group(2).upper(), m.group(3)
+      ent_map.setdefault(eid, (etype, eargs))
+      if eargs.count("(") != eargs.count(")"):
+        bad_parens.append(f"#{{eid}}={{etype}}")
+      if etype in ("IFCCARTESIANPOINTLIST2D", "IFCCARTESIANPOINTLIST3D"):
+        if re.match(r"^\\s*\\(\\s*\\(\\s*\\(", eargs):
+          bad_pointlists.append(f"#{{eid}}={{etype}} (extra wrapping parens; expected ((x1,y1),(x2,y2)))")
+      elif etype == "IFCEXTRUDEDAREASOLID":
+        parts = [p.strip() for p in eargs.split(",")]
+        if len(parts) != 4:
+          bad_extrusions.append(f"#{{eid}}: expected 4 args, got {{len(parts)}}")
+        else:
+          try:
+            depth = float(parts[3])
+            if depth <= 0:
+              bad_extrusions.append(f"#{{eid}}: non-positive extrusion depth {{depth}}")
+          except ValueError:
+            bad_extrusions.append(f"#{{eid}}: invalid depth {{parts[3]!r}}")
+      elif etype == "IFCSHAPEREPRESENTATION":
+        if re.search(r",\\s*\\(\\s*\\)\\s*$", eargs):
+          bad_shapes.append(f"#{{eid}}: empty Items list")
+    for eid, (etype, eargs) in ent_map.items():
+      for ref in re.findall(r"#(\\d+)", eargs):
+        if ref not in ent_map:
+          dangling_refs.append(f"#{{eid}}({{etype}})->#{{ref}}")
+    if bad_parens:
+      critical.append(f"IFC_UNBALANCED_PARENS: {{label}}: {{bad_parens[:8]}}")
+    if bad_pointlists:
+      critical.append(f"IFC_BAD_POINTLIST_SYNTAX: {{label}}: {{bad_pointlists[:8]}}")
+    if bad_extrusions:
+      critical.append(f"IFC_BAD_EXTRUDED_SOLID: {{label}}: {{bad_extrusions[:8]}}")
+    if bad_shapes:
+      critical.append(f"IFC_BAD_SHAPE_REP: {{label}}: {{bad_shapes[:8]}}")
+    if dangling_refs:
+      critical.append(f"IFC_DANGLING_REF: {{label}} has {{len(dangling_refs)}} missing #ref(s): {{dangling_refs[:10]}}")
     geom_hits = len(re.findall(r"IFC(?:WALL|SLAB|BEAM|COLUMN|PIPE|CABLE|DUCT|FLOW|SITE|BUILDING|SPACE|FIXTURE)", txt, re.I))
     summary.append(f"{{label}}: IFC syntax checked ({{len(data)}} B, ~{{len(ids)}} entities, dup={{dup_ids}}, geom={{geom_hits}})")
     if geom_hits == 0:
@@ -484,7 +532,10 @@ def inspect_bytes(label, ext, data):
         except OSError:
           pass
     except ImportError:
-      pass
+      warnings.append(
+          f"{{label}}: ifcopenshell not installed; pure-stdlib STEP checks ran — "
+          f"verify IFC entity syntax strictly against any example.ifc/contract in the workspace"
+      )
     except Exception as exc:
       critical.append(f"IFC_OPEN_ERROR: {{label}} failed ifcopenshell.open ({{str(exc)[:140]}})")
   elif ext == ".dxf":

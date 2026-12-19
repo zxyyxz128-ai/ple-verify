@@ -515,6 +515,36 @@ def test_hard_daily_quota_fails_fast() -> None:
   asyncio.run(_run())
 
 
+def test_preflight_catches_ifc_step_bugs_without_ifcopenshell() -> None:
+  with tempfile.TemporaryDirectory() as tmp:
+    out_dir = pathlib.Path(tmp) / "output"
+    out_dir.mkdir()
+    ifc = out_dir / "model.ifc"
+    ifc.write_text(
+        "ISO-10303-21;\n"
+        "DATA;\n"
+        "#1=IFCPROJECT('p1',$,'Site',$,$,$,$,$,$);\n"
+        "#100=IFCBUILDING('b1',$,'DH',$,$,$,$,$,$,$,$,$);\n"
+        "#100=IFCBUILDING('b1',$,'DH',$,$,$,#9999,$,$,$,$,$);\n"
+        "#1100=IFCCARTESIANPOINTLIST2D((((0,0),(10,0),(10,10),(0,10))));\n"
+        "#4100=IFCEXTRUDEDAREASOLID(#3100,#9,#7,-5.0);\n"
+        "#5100=IFCSHAPEREPRESENTATION(#10,'Body','SweptSolid',());\n"
+        "ENDSEC;\n"
+        "END-ISO-10303-21;\n",
+        encoding="utf-8",
+    )
+    cmd = domain_checks.build_preflight_command([str(out_dir)])
+    script = cmd.split("\n", 1)[1].rsplit("__PLE_AUDIT__", 1)[0]
+    proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True)
+    report = domain_checks.parse_preflight_output(proc.stdout)
+    crit = "\n".join(report["critical"])
+    assert "IFC_DUPLICATE_ID" in crit, report
+    assert "IFC_BAD_POINTLIST_SYNTAX" in crit, report
+    assert "IFC_BAD_EXTRUDED_SOLID" in crit, report
+    assert "IFC_BAD_SHAPE_REP" in crit, report
+    assert "IFC_DANGLING_REF" in crit, report
+
+
 def test_submission_yaml_validates_with_ple_kit() -> None:
   ple_root = ROOT.parent / "ple"
   if not ple_root.exists():
@@ -539,6 +569,7 @@ if __name__ == "__main__":
       test_preflight_script_runs_and_catches_bugs,
       test_preflight_catches_wrong_path_and_empty_output_dir,
       test_preflight_flags_sparse_constraint_register,
+      test_preflight_catches_ifc_step_bugs_without_ifcopenshell,
       test_discipline_checklist,
       test_compaction_preserves_recent_and_thinking,
       test_empty_verifier_does_not_silently_pass,

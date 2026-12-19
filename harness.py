@@ -92,7 +92,7 @@ Rules:
 - Compute everything with Python, never mentally. Double-check units at every conversion boundary, sum all cost/quantity line items completely (do not drop connections, accessories, or tie-downs), and assert every hard constraint explicitly.
 - For spreadsheets (.xlsx) with formulas, recalculate cached values (e.g. LibreOffice --headless --convert-to xlsx if installed) and confirm zero error cells.
 - If a deliverable is a Python script (e.g. solution.py), execute it end-to-end inside the container and verify exit code 0 and generated outputs.
-- Write every deliverable to its EXACT required path and format (watch out when `task.md` sits inside a task subfolder like `<task_dir>/task.md` — `output/submission.zip` means `<task_dir>/output/submission.zip`, NOT `/filesystem/output/submission.zip`!), then re-open the final saved files in Python and quote ONLY numbers printed from the actual files — never estimate or invent counts/totals in your summary.
+- Write every deliverable to its EXACT required path and format (watch out when `task.md` sits inside a task subfolder like `<task_dir>/task.md` — `output/submission.zip` means `<task_dir>/output/submission.zip`, NOT `/filesystem/output/submission.zip`!), follow the exact structure of any reference/example file or schema contract provided, run any local validation/client script in the project folder against your deliverable, then re-open the final saved files in Python and quote ONLY numbers printed from the actual files — never estimate or invent counts/totals in your summary.
 - When complete, reply without calling a tool: list each deliverable path and its verified numbers read straight from the saved deliverables.
 
 Domain reminders:
@@ -897,6 +897,34 @@ async def solve(
         effort=cfg.worker_effort,
     )
     summary = new_summary or summary
+
+  # Final zero-LLM-cost preflight safety gate so the last fix round never
+  # introduces a silent regression (e.g. duplicate IFC IDs, bad syntax, wrong path).
+  if cfg.enable_preflight and has_time(effective_wrap_up):
+    final_pf = await run_preflight(session, task)
+    final_crit = final_pf.get("critical", [])
+    if final_crit:
+      await session.log(f"post-fix preflight caught {len(final_crit)} critical issue(s)")
+      work.append({
+          "role": "user",
+          "content": (
+              "FINAL automated preflight after your last edit caught CRITICAL"
+              " issues that would break grading:\n"
+              + "\n".join(f"- {c}" for c in final_crit)
+              + "\n\nFix ONLY these critical issues right now, re-verify, and"
+              " reply with your short updated summary."
+          ),
+      })
+      new_summary, _ = await run_agent(
+          session,
+          state,
+          work,
+          worker_tools,
+          effective_wrap_up,
+          final=True,
+          effort=cfg.worker_effort,
+      )
+      summary = new_summary or summary
 
   return (
       summary
