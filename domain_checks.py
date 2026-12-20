@@ -443,7 +443,15 @@ def inspect_bytes(label, ext, data):
     bad_pointlists = []
     bad_extrusions = []
     bad_shapes = []
+    bad_inline = []
     dangling_refs = []
+    inline_obj_re = re.compile(
+        r"\\bIFC(?:INDEXEDPOLYCURVE|POLYLINE|CARTESIANPOINT|CARTESIANPOINTLIST[23]D"
+        r"|DIRECTION|AXIS2PLACEMENT[23]D|ARBITRARYCLOSEDPROFILEDEF|RECTANGLEPROFILEDEF"
+        r"|CIRCLEPROFILEDEF|EXTRUDEDAREASOLID|SHAPEREPRESENTATION|PRODUCTDEFINITIONSHAPE"
+        r"|LOCALPLACEMENT)\\s*\\(",
+        re.I,
+    )
     for raw_ln in txt.splitlines():
       ln = raw_ln.strip()
       m = re.match(r"^#(\\d+)\\s*=\\s*([A-Z0-9_]+)\\((.*)\\)\\s*;$", ln)
@@ -453,6 +461,9 @@ def inspect_bytes(label, ext, data):
       ent_map.setdefault(eid, (etype, eargs))
       if eargs.count("(") != eargs.count(")"):
         bad_parens.append(f"#{{eid}}={{etype}}")
+      m_inl = inline_obj_re.search(eargs)
+      if m_inl:
+        bad_inline.append(f"#{{eid}}({{etype}}) nests {{m_inl.group(0)}} inline — assign it a top-level #id and reference #id!")
       if etype in ("IFCCARTESIANPOINTLIST2D", "IFCCARTESIANPOINTLIST3D"):
         if re.match(r"^\\s*\\(\\s*\\(\\s*\\(", eargs):
           bad_pointlists.append(f"#{{eid}}={{etype}} (extra wrapping parens; expected ((x1,y1),(x2,y2)))")
@@ -482,6 +493,8 @@ def inspect_bytes(label, ext, data):
       critical.append(f"IFC_BAD_EXTRUDED_SOLID: {{label}}: {{bad_extrusions[:8]}}")
     if bad_shapes:
       critical.append(f"IFC_BAD_SHAPE_REP: {{label}}: {{bad_shapes[:8]}}")
+    if bad_inline:
+      critical.append(f"IFC_INLINE_ENTITY: {{label}} illegally nests entity instance(s) inline (invalid ISO-10303-21 STEP!): {{bad_inline[:8]}}")
     if dangling_refs:
       critical.append(f"IFC_DANGLING_REF: {{label}} has {{len(dangling_refs)}} missing #ref(s): {{dangling_refs[:10]}}")
     # Validate JSON payloads embedded inside STEP IFCTEXT('...') / IFCLABEL('...')
