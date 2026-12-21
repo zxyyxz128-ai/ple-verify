@@ -525,6 +525,22 @@ def inspect_bytes(label, ext, data):
         tmp_ifc = tf.name
       try:
         model = ifcopenshell.open(tmp_ifc)
+        try:
+          import ifcopenshell.validate
+          v_logger = ifcopenshell.validate.json_logger()
+          ifcopenshell.validate.validate(model, v_logger)
+          v_errs = [
+              f"{{s.get('type','err')}}: {{str(s.get('message',''))[:100]}}"
+              for s in getattr(v_logger, "statements", [])
+              if str(s.get("level", "")).lower() in ("error", "critical")
+          ]
+          if v_errs:
+            critical.append(
+                f"IFC_SCHEMA_EXPRESS_ERROR: {{label}} has {{len(v_errs)}} schema/EXPRESS violation(s): "
+                f"{{v_errs[:6]}}"
+            )
+        except Exception:
+          pass
         settings = ifcopenshell.geom.settings()
         bad_bodies = []
         body_checked = 0

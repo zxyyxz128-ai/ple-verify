@@ -549,6 +549,29 @@ def test_preflight_catches_ifc_step_bugs_without_ifcopenshell() -> None:
     assert "IFC_BAD_EMBEDDED_JSON" in crit, report
 
 
+def test_transient_503_after_worker_preserves_summary() -> None:
+  async def _run():
+    sess = FakeSession("Deliver /app/output/memo.docx")
+    # Save original waits and shorten for fast unit test
+    orig = harness.RETRY_WAITS
+    harness.RETRY_WAITS = ()
+    try:
+      client = FakeClient([
+          FakeReply("Worker finished memo.docx with verified numbers."),
+          FakeAPIError(503, "UNAVAILABLE"),
+      ])
+      out = await harness.solve(
+          sess,
+          client=client,
+          config=_cfg(enable_planner=False, enable_preflight=False, enable_verifier=True),
+      )
+      assert out == "Worker finished memo.docx with verified numbers.", out
+    finally:
+      harness.RETRY_WAITS = orig
+
+  asyncio.run(_run())
+
+
 def test_submission_yaml_validates_with_ple_kit() -> None:
   ple_root = ROOT.parent / "ple"
   if not ple_root.exists():
@@ -580,6 +603,7 @@ if __name__ == "__main__":
       test_reasoning_effort_fallback_and_mcp,
       test_milestone_nudge_and_nonempty_fallback,
       test_hard_daily_quota_fails_fast,
+      test_transient_503_after_worker_preserves_summary,
       test_submission_yaml_validates_with_ple_kit,
   ]
   for fn in tests:

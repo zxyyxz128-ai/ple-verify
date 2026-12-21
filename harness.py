@@ -46,7 +46,7 @@ import domain_checks
 import taskbridge
 
 MAX_EFFORT_MODELS = ("claude", "glm", "gpt-6", "deepseek-v4")
-RETRY_WAITS = (5, 15, 30, 60, 120)
+RETRY_WAITS = (5, 15, 30, 60, 120, 180, 300, 300)
 CONTEXT_FULL = re.compile(
     r"context.?(length|window)|prompt is too long|maximum prompt length"
     r"|exceed[^.]{0,40}(token|context)",
@@ -740,6 +740,15 @@ def _make_client(cfg: Config) -> Any:
   )
 
 
+def _is_transient_outage(exc: Exception) -> bool:
+  status = getattr(exc, "status_code", None)
+  if isinstance(status, int) and (status in (408, 409, 429) or status >= 500):
+    return True
+  return isinstance(exc, (ConnectionError, TimeoutError, OSError)) or (
+      type(exc).__name__ in ("APIConnectionError", "APITimeoutError")
+  )
+
+
 async def solve(
     session: Any,
     *,
@@ -835,14 +844,22 @@ async def solve(
         + f"## Automated Preflight Audit\n{_format_preflight(preflight)}\n\n"
         + f"## Engineer's Summary\n{summary}"
     )
-    verdict, v_tools = await run_agent(
-        session,
-        state,
-        _conversation(VERIFIER_PROMPT, session, review_prompt, checklist),
-        read_only_tools,
-        verifier_until,
-        effort=cfg.verifier_effort,
-    )
+    try:
+      verdict, v_tools = await run_agent(
+          session,
+          state,
+          _conversation(VERIFIER_PROMPT, session, review_prompt, checklist),
+          read_only_tools,
+          verifier_until,
+          effort=cfg.verifier_effort,
+      )
+    except Exception as exc:
+      if (summary or session.final_message) and _is_transient_outage(exc):
+        await session.log(
+            f"verifier stopped by outage ({exc}); keeping completed worker summary"
+        )
+        break
+      raise
     await session.log(f"verifier r{round_idx + 1} (tools={v_tools}): {verdict[:1000]}")
 
     explicit_pass = _is_explicit_pass(verdict)
@@ -887,16 +904,24 @@ async def solve(
     fix_until = (
         effective_wrap_up if round_idx == cfg.max_fix_rounds - 1 else verifier_until
     )
-    new_summary, _ = await run_agent(
-        session,
-        state,
-        work,
-        worker_tools,
-        fix_until,
-        final=True,
-        effort=cfg.worker_effort,
-    )
-    summary = new_summary or summary
+    try:
+      new_summary, _ = await run_agent(
+          session,
+          state,
+          work,
+          worker_tools,
+          fix_until,
+          final=True,
+          effort=cfg.worker_effort,
+      )
+      summary = new_summary or summary
+    except Exception as exc:
+      if (summary or session.final_message) and _is_transient_outage(exc):
+        await session.log(
+            f"fix round stopped by outage ({exc}); keeping prior completed summary"
+        )
+        break
+      raise
 
   # Final zero-LLM-cost preflight safety gate so the last fix round never
   # introduces a silent regression (e.g. duplicate IFC IDs, bad syntax, wrong path).
@@ -915,16 +940,24 @@ async def solve(
               " reply with your short updated summary."
           ),
       })
-      new_summary, _ = await run_agent(
-          session,
-          state,
-          work,
-          worker_tools,
-          effective_wrap_up,
-          final=True,
-          effort=cfg.worker_effort,
-      )
-      summary = new_summary or summary
+      try:
+        new_summary, _ = await run_agent(
+            session,
+            state,
+            work,
+            worker_tools,
+            effective_wrap_up,
+            final=True,
+            effort=cfg.worker_effort,
+        )
+        summary = new_summary or summary
+      except Exception as exc:
+        if (summary or session.final_message) and _is_transient_outage(exc):
+          await session.log(
+              f"post-fix stopped by outage ({exc}); keeping prior completed summary"
+          )
+        else:
+          raise
 
   return (
       summary
